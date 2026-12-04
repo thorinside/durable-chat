@@ -33,6 +33,7 @@ import { loadProjectReceipt, prepareProjectTarget } from "./project-state.ts";
 import { hostProject } from "./project-host.ts";
 import { inspectProjectTargetForLaunch } from "./project-target.ts";
 import { JOURNAL_PROTOCOL, journalLaunchAttempt, recordLaunchJournal } from "./project-launch-journal.ts";
+import { listProjectLaunches } from "./project-launch-list.ts";
 
 const OPTIONS = {
 	store: { type: "string" as const },
@@ -42,6 +43,8 @@ const OPTIONS = {
 	endpoint: { type: "string" as const },
 	"sessions-dir": { type: "string" as const },
 	"launch-id": { type: "string" as const },
+	limit: { type: "string" as const },
+	offset: { type: "string" as const },
 	force: { type: "boolean" as const, default: false },
 	local: { type: "boolean" as const, default: false },
 	plain: { type: "boolean" as const, default: false },
@@ -319,6 +322,14 @@ async function main(): Promise<void> {
 		return;
 	}
 	const command = positionals[0];
+	if (command === "launches") {
+		try {
+			if (positionals.length !== 2 || positionals[1] !== "list" || Object.entries(values).some(([key, value]) => !["limit", "offset"].includes(key) && value !== undefined && value !== false)) launchError("projectLaunchInvalid");
+			const result = await listProjectLaunches({ ...(values.limit === undefined ? {} : { limit: Number(values.limit) }), ...(values.offset === undefined ? {} : { offset: Number(values.offset) }) });
+			process.stdout.write(`${JSON.stringify(result)}\n`);
+		} catch (error) { process.stdout.write(`${JSON.stringify(errorResult(error))}\n`); process.exitCode = 1; }
+		return;
+	}
 	if (command === "project") {
 		try {
 			if (positionals.length !== 2 || Object.entries(values).some(([key, value]) => key !== "launch-id" && value !== undefined && value !== false)) launchError("projectLaunchInvalid");

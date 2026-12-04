@@ -183,6 +183,45 @@ and [ACP stable v1 schema, schema-v1.33.0](https://github.com/agentclientprotoco
 The schema release number is **not** the ACP wire version or an ACP SDK version;
 no SDK dependency was added.
 
+## Owner-local project launch discovery
+
+Use `dchat launches list` to find local launch and request IDs, historical
+receipt stages, recorded host locations, and a separately observed current Main
+liveness verdict. Output is JSON; pagination and command syntax are defined by
+CLI help (`src/commands.ts`). Missing historical metadata is `null`, not
+backfilled. A stored `ready` stage or an empty job board does not mean Main is
+currently online. An unavailable/unknown owner is not permission to retry,
+reseed, take over its pane, or remove SQLite sidecars.
+
+Listing reads only the existing protected launch metadata registry and exact
+owner endpoints; it never opens a conversation database, starts a host, reads
+history, or grants access. Recorded pane/socket locations are telemetry, not
+authorization. A different current owner generation cannot validate an old
+receipt merely because its cwd or PID looks familiar.
+
+After finding an ID, `dchat project receipt --launch-id <UUID>` reads its
+existing receipt. The other project helpers are trusted runner integration
+seams, not an alternative first-use onboarding flow: `inspect` consumes the
+registered typed target, `prepare` consumes an authorized intent, and `host`
+uses an already-prepared receipt. Follow the normal owner consent and startup
+approval flow; do not hand-author proofs/intents or auto-approve failed setup.
+The source contracts in `src/project-launch-protocol.ts` and CLI help win over
+prose descriptions.
+
+The optional `project journal-protocol` handshake is independent of the exact
+default helper protocol. Negotiated producers may append closed, finite events
+through `project journal`; the calling contract is
+`LaunchJournalEvent`/`parseJournalEvent` in
+`src/project-launch-journal.ts`. These events record actual known IDs, stage,
+outcome, coded failure, time and inspected paths—not intents, proofs, output or
+credentials. Optional UUID `commandId` and `inspectionRef` correlate the actual
+producer diagnostic; `inspectionRef` is not an artifact handle or access grant.
+Detailed finite transport diagnostics stay with that producer, not in this journal. A failure before a helper can start remains the runner/server
+producer's diagnostic responsibility; no local row does **not** mean no failure
+or safe retry. Older helpers need not support this optional interface; callers
+must negotiate it without a fallback spawn. Runner integration is separate.
+No recovery or automatic retry command is provided by this metadata surface.
+
 ## Herdr pane status
 
 Run `dchat` normally in a Herdr pane. The TUI and plain chat report `dchat` to
