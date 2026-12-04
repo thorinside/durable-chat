@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -44,4 +45,30 @@ export function acquireFileMutex(path: string): () => void {
 	}
 	let released = false;
 	return () => { if (!released) { released = true; db.close(); } };
+}
+
+// Separate from source directories: merely inspecting a closed store must not create a sidecar there.
+// Fixed per-uid rendezvous, independent of HOME/TMPDIR/project configuration, like the owner socket.
+const ownedStores = new Set<string>();
+function storeLeasePath(path: string): string {
+	const store = physicalStorePath(path);
+	const uid = process.getuid?.();
+	if (uid === undefined) return `${store}.owner-lock.sqlite`;
+	const directory = join("/tmp", `dchat-store-leases-${uid}`);
+	privateDirectory(directory);
+	return join(directory, `${createHash("sha256").update(store).digest("hex")}.sqlite`);
+}
+export function ownsStoreLease(path: string): boolean { return ownedStores.has(physicalStorePath(path)); }
+export function acquireStoreLease(path: string): () => void {
+	const store = physicalStorePath(path);
+	if (ownedStores.has(store)) return launchError("projectLaunchBusy");
+	const release = acquireFileMutex(storeLeasePath(store));
+	ownedStores.add(store);
+	let closed = false;
+	return () => { if (!closed) { closed = true; ownedStores.delete(store); release(); } };
+}
+/** A synchronous snapshot may read this process's already-owned store without another writer interleaving. */
+export function acquireStoreInspection(path: string): () => void {
+	if (!process.getuid) return launchError("projectLaunchUnsupported");
+	return ownsStoreLease(path) ? () => {} : acquireFileMutex(storeLeasePath(path));
 }

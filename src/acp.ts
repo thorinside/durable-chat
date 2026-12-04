@@ -259,7 +259,7 @@ export function entryUpdates(
 		const id = `entry:${entry.id}:${index}`;
 		if (message.role === "user" || message.role === "assistant") {
 			const value = text(message.content);
-			if (value)
+			if (value && imported?.visibility !== "internal")
 				result.push({
 					sessionUpdate:
 						message.role === "user"
@@ -273,6 +273,7 @@ export function entryUpdates(
 			if (message.role === "assistant")
 				for (const [blockIndex, block] of message.content.entries())
 					if (block.type === "toolCall") {
+						if (imported?.visibility === "internal") { toolIds.delete(block.id); continue; }
 						const toolCallId = `call:${entry.id}:${index}:${blockIndex}`;
 						toolIds.set(block.id, toolCallId);
 						result.push({
@@ -287,18 +288,17 @@ export function entryUpdates(
 					}
 		} else if (message.role === "toolResult") {
 			const toolCallId = toolIds.get(message.toolCallId);
-			if (!toolCallId)
+			if (!toolCallId) {
+				if (imported?.visibility === "internal") continue;
 				throw new Error("Main tool result has no preceding native call");
+			}
 			result.push({
 				sessionUpdate: "tool_call_update",
 				toolCallId,
 				status: message.isError ? "failed" : "completed",
-				content: [
-					{
-						type: "content",
-						content: { type: "text", text: text(message.content) },
-					},
-				],
+				...(imported?.visibility === "internal" ? {} : { content: [
+					{ type: "content", content: { type: "text", text: text(message.content) } },
+				] }),
 			});
 		}
 	}

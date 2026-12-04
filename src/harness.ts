@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
-import { acquireFileMutex, physicalStorePath } from "./project-launch-lock.ts";
+import { acquireStoreLease } from "./project-launch-lock.ts";
 import { ProjectLaunchSource } from "./project-source.ts";
 import { assertManagedStoreAvailable } from "./project-state.ts";
 import { dirname, resolve } from "node:path";
@@ -154,7 +154,7 @@ export function acquireStoreLock(storePath: string): () => void {
 		} catch { return undefined; }
 	};
 	let release: () => void;
-	try { release = acquireFileMutex(`${physicalStorePath(storePath)}.owner-lock.sqlite`); }
+	try { release = acquireStoreLease(storePath); }
 	catch (error) {
 		const pid = owner();
 		if (pid !== undefined && isAlive(pid)) throw new StoreInUseError(storePath, pid);

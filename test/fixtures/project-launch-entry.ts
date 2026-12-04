@@ -36,6 +36,7 @@ if (process.argv[2] === "probe") {
 	let runtime: AppRuntime | undefined;
 	let intent: LaunchIntent | undefined;
 	let commits = 0;
+	let expectedCheckpoint: number | undefined;
 	const capabilities: string[] = [];
 	const projectId = randomUUID(), deniedProjectId = randomUUID();
 	const server = createServer(async (request, response) => {
@@ -70,8 +71,9 @@ if (process.argv[2] === "probe") {
 					assert.deepEqual(meta.proof.source, runtime.projectLaunch.hint());
 					capabilities.push(meta.proof.capability);
 					const receipt = await runtime.projectLaunch.execute(meta.intent, meta.proof);
+					assert.equal(receipt.checkpoint?.entryId, expectedCheckpoint);
 					commits++;
-					result = { content: [{ type: "text", text: JSON.stringify({ success: true, data: { status: "accepted", checkpoint: receipt.checkpoint } }) }] };
+					result = { content: [{ type: "text", text: JSON.stringify({ success: true, data: { id: receipt.launchId, status: "accepted", requestId: receipt.requestId, projectId: receipt.target.projectId, checkoutId: receipt.target.checkoutId, runnerId: receipt.target.runnerId } }) }] };
 				}
 			}
 			response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
@@ -113,10 +115,11 @@ if (process.argv[2] === "probe") {
 		runtime = await openRuntime({ cwd, configPath: config, storePath: join(cwd, "owner.sqlite"), mcpServers: { substrate: { url: endpoint } } });
 		assert.deepEqual((await runtime.root.agent(runtime.context)).tools.map((tool) => tool.name), ["task", "fork", "reminder"]);
 		const completed = await runtime.root.commit((tx) => tx.appendEntry(runtime!.root.id, { kind: "pi.assistant", model: [fauxAssistantMessage("completed OWNER context")] }), runtime.context);
+		expectedCheckpoint = Number(completed.id);
 		await runtime.root.commit((tx) => tx.appendEntry(runtime!.root.id, { kind: "pi.assistant", model: [fauxAssistantMessage(fauxToolCall("task", { action: "create", brief: "CURRENT-PENDING-OWNER-ROUND" }), { stopReason: "toolUse" })] }), runtime.context);
 		const result = await invokeInExposedAgent(runtime, projectId);
 		assert.equal(result.message.isError, false, result.text);
-		assert.equal(JSON.parse(result.text).data.checkpoint.entryId, completed.id);
+		assert.equal(JSON.parse(result.text).data.projectId, projectId);
 		assert.equal(commits, 1);
 		assert.equal(existsSync(join(targetCwd, ".durable-chat/store.sqlite")), true);
 		const denied = await invokeInExposedAgent(runtime, deniedProjectId);

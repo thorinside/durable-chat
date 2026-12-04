@@ -1,3 +1,4 @@
+import { createConnection } from "node:net";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -12,12 +13,12 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/provid
 import { AgentDoc, createRegistry, defineDoc, defineExtension, defineTask, Harness, InboxDoc, LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AppRuntime } from "../src/harness.ts";
-import { acquireStoreLock } from "../src/harness.ts";
+import { acquireStoreLock, openRuntime } from "../src/harness.ts";
 import { ProjectLaunchSource } from "../src/project-source.ts";
 import { captureProjectContext, writeProjectSeed } from "../src/project-seed.ts";
 import { PROJECT_SEED_ENTRY } from "../src/project-seed-entry.ts";
 import { AGENT_MESSAGE_KIND, agentMessageInput, mainReadEntry } from "../src/main-agent.ts";
-import { entryUpdates } from "../src/acp.ts";
+import { entryUpdates, ownerAddress, readFrames } from "../src/acp.ts";
 import { assertManagedStoreAvailable, inspectProjectTarget, loadProjectReceipt, mainIdForStore, prepareProjectTarget, verifyProjectHostReceipt } from "../src/project-state.ts";
 import { audienceOf, canonical, intentDigest, parseIntent, parseLaunchRequest, ProjectLaunchError, PROJECT_LAUNCH_META, type LaunchIntent, type LaunchTarget } from "../src/project-launch-protocol.ts";
 import { callProjectLaunch } from "../src/project-launch-mcp.ts";
@@ -104,7 +105,13 @@ test("safe seed imports completed context/projections but zero inherited executa
 	assert.ok(publicRead.some((m) => m.role === "assistant" && m.text.includes("completed source")));
 	assert.ok(!JSON.stringify(publicRead).includes("INTERNAL-COMPACTION"));
 	const ids = new Map<string, string>();
-	assert.doesNotThrow(() => entries.flatMap((e) => entryUpdates(e, ids)));
+	const publicEvents = entries.flatMap((e) => entryUpdates(e, ids));
+	assert.ok(!JSON.stringify(publicEvents).includes("INTERNAL-COMPACTION-SUMMARY"));
+	const call = publicEvents.find((event) => event.sessionUpdate === "tool_call");
+	assert.ok(call);
+	const completion = publicEvents.find((event) => event.sessionUpdate === "tool_call_update" && event.toolCallId === call.toolCallId);
+	assert.equal(completion?.status, "completed");
+	assert.equal(completion?.content, undefined, "internal imported result content remains private while completion linkage survives");
 	assert.ok((await source.harness.inspect(context)).tasks.some((task) => task.record.kind === JobTask.definition.name));
 	assert.ok((await source.harness.inspect(context)).tasks.some((task) => task.record.kind === ReminderTask.definition.name));
 	assert.equal((await target.inspect(context)).tasks.length, 0);
@@ -148,7 +155,7 @@ test("two-leg MCP proof stays private, retries reuse target, and echo errors can
 			if (meta.phase === "prepare") return { content: [{ type: "text", text: JSON.stringify({ success: true, data: { status: "awaitingSourceProof", intent: value } }) }] };
 			commits++; capability = meta.proof.capability;
 			const receipt = await local.execute(meta.intent, meta.proof);
-			return { content: [{ type: "text", text: JSON.stringify({ success: true, data: { status: "accepted", receipt } }) }] };
+			return { content: [{ type: "text", text: JSON.stringify({ success: true, data: { id: receipt.launchId, status: "accepted", requestId: receipt.requestId, projectId: receipt.target.projectId, checkoutId: receipt.target.checkoutId, runnerId: receipt.target.runnerId } }) }] };
 		},
 	};
 	const args = { ...value.selectors, requestId: value.requestId };
@@ -239,6 +246,52 @@ test("context-only edits stay internal and edits beyond the completed cutoff rev
 	const snapshot = await captureProjectContext(runtime);
 	assert.ok(!JSON.stringify(snapshot).includes("original user content"));
 	assert.equal(snapshot.messages.find(({ message }) => JSON.stringify(message).includes("private replacement"))?.projection.visibility, "internal");
+	const sourceEvents = (await root.entries({ order: "ascending" }, 100, undefined, context)).items.flatMap((entry) => entryUpdates(entry, new Map()));
+	assert.ok(!JSON.stringify(sourceEvents).includes("private replacement"));
+	const imported = join(env.dir, "edited-seed.sqlite");
+	await writeProjectSeed(imported, snapshot, { target: env.target, launchId: randomUUID(), intentHash: "a".repeat(64) });
+	const seeded = await Harness.open(await openNodeSqliteStorage(imported), { models: createModels(), registry: createRegistry() }, context);
+	try {
+		const targetRoot = await seeded.root(context);
+		assert.ok(JSON.stringify(await targetRoot.context(context)).includes("private replacement"));
+		const events = (await targetRoot.entries({ order: "ascending" }, 100, undefined, context)).items.flatMap((entry) => entryUpdates(entry, new Map()));
+		assert.ok(!JSON.stringify(events).includes("private replacement"), "internal source context must not become a public ACP user chunk after import");
+		assert.ok(JSON.stringify(events).includes("completed edited context"));
+	} finally { await seeded.close(context); }
+	// Exercise actual owner/socket history replay, not just the projection helper.
+	const ipc = join(env.dir, "isolated-ipc"), config = join(env.dir, "offline.yaml");
+	mkdirSync(ipc, { mode: 0o700 });
+	writeFileSync(config, "provider: faux\ncodemode: false\nmcp:\n  enabled: false\n");
+	const oldIpc = process.env.DCHAT_IPC_DIR;
+	process.env.DCHAT_IPC_DIR = ipc;
+	let owner: AppRuntime | undefined;
+	try {
+		owner = await openRuntime({ cwd: env.cwd, storePath: imported, configPath: config, withMcp: false });
+		const socket = createConnection(ownerAddress(imported)), observed: unknown[] = [];
+		const pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>();
+		let next = 0;
+		readFrames(socket, (message: any) => {
+			if (message.method === "session/update") observed.push(message.params.update);
+			if (message.id !== undefined) {
+				const waiter = pending.get(message.id); pending.delete(message.id);
+				if (message.error) waiter?.reject(new Error(message.error.message)); else waiter?.resolve(message.result);
+			}
+		}, (error) => { for (const waiter of pending.values()) waiter.reject(error); });
+		const request = (method: string, params: unknown) => new Promise<any>((resolve, reject) => {
+			const id = ++next; pending.set(id, { resolve, reject });
+			socket.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+		});
+		try {
+			await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			await request("session/load", { sessionId: mainIdForStore(imported), cwd: env.cwd, mcpServers: [] });
+			assert.ok(JSON.stringify(observed).includes("completed edited context"));
+			assert.ok(!JSON.stringify(observed).includes("private replacement"));
+		} finally { socket.destroy(); }
+	} finally {
+		await owner?.close();
+		if (oldIpc === undefined) delete process.env.DCHAT_IPC_DIR; else process.env.DCHAT_IPC_DIR = oldIpc;
+	}
+
 	const source = new ProjectLaunchSource(() => runtime, env.options);
 	const identity = { mainId: mainIdForStore(join(env.dir, "edited-source.sqlite")), runtimeId: randomUUID() };
 	source.bind(identity.mainId, identity.runtimeId);

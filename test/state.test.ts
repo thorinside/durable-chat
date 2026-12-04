@@ -125,8 +125,8 @@ test("a missing or invalid source leaves local state and configuration untouched
 	assert.equal(paths.run("state", "fork").status, 1);
 	assert.equal(existsSync(paths.storePath), false);
 	assert.equal(readFileSync(paths.localConfig, "utf8"), localText);
-	// The permanent kernel lease is coordination metadata, not a created logical state.
-	assert.deepEqual(readdirSync(join(paths.cwd, ".durable-chat")).sort(), ["config.yaml", "store.sqlite.owner-lock.sqlite"]);
+	// Permanent owner coordination is outside this source/project directory.
+	assert.deepEqual(readdirSync(join(paths.cwd, ".durable-chat")).sort(), ["config.yaml"]);
 	assert.equal(existsSync(`${paths.storePath}.lock`), false);
 });
 

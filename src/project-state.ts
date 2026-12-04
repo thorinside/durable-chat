@@ -1,6 +1,6 @@
-import { closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { localConfigPath, setConfigValue } from "./config.ts";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parse as parseYaml } from "yaml";
@@ -11,7 +11,7 @@ import { PendingReminders, ReminderTask } from "./reminders.ts";
 import { JobWorkspaceDoc } from "./workspaces.ts";
 import { JobTags } from "./tags.ts";
 import { RebootArchive } from "./reboot.ts";
-import { acquireFileMutex, physicalStorePath, privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
+import { acquireFileMutex, acquireStoreInspection, acquireStoreLease, ownsStoreLease, physicalStorePath, privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
 import { canonical, digest, intentDigest, launchError, parseCreator, parseTarget, requestDigest, uuid, type LaunchIntent, type LaunchReceipt, type LaunchTarget, type TargetInspection } from "./project-launch-protocol.ts";
 import { writeProjectSeed, type PortableContext } from "./project-seed.ts";
 
@@ -120,9 +120,34 @@ function publicReceipt(receipt: StoredReceipt): LaunchReceipt { const { stagingP
 /** Read only: never open a Harness, migrate another owner's DB, resolve auth, or run tasks. */
 export function validateProjectDatabase(path: string, target: LaunchTarget, expectedSeed?: { launchId: string; intentHash: string }, matchingStagingFile?: string): void {
 	ownedStateFile(path, matchingStagingFile);
+	const release = acquireStoreInspection(path);
+	let directory: string | undefined;
 	let db: DatabaseSync | undefined;
 	try {
-		db = new DatabaseSync(path, { readOnly: true });
+		const owned = ownsStoreLease(path);
+		// Unmanaged WAL/legacy owners cannot supply a coherent multi-file cut. Never ignore committed WAL.
+		const names = [path, `${path}-wal`, `${path}-shm`, `${path}-journal`, `${path}.lock`];
+		const fingerprint = () => names.map((file) => {
+			const stat = lstatSync(file, { throwIfNoEntry: false, bigint: true });
+			return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : undefined;
+		});
+		if (!owned && names.slice(1).some((file) => lstatSync(file, { throwIfNoEntry: false }))) return launchError("projectLaunchStateUnsafe");
+		const before = fingerprint();
+		const header = Buffer.alloc(20), fd = openSync(path, "r");
+		try { readSync(fd, header); } finally { closeSync(fd); }
+		if (header.subarray(0, 16).toString() !== "SQLite format 3\0") return launchError("projectLaunchStateIncompatible");
+		if (!owned && (header[18] !== 2 || header[19] !== 2)) return launchError("projectLaunchStateUnsafe");
+		if (lstatSync(`${path}-journal`, { throwIfNoEntry: false })) return launchError("projectLaunchStateUnsafe");
+		directory = mkdtempSync(join(tmpdir(), "dchat-inspect-"));
+		const snapshot = join(directory, "store.sqlite");
+		copyFileSync(path, snapshot); chmodSync(snapshot, 0o600);
+		if (lstatSync(`${path}-wal`, { throwIfNoEntry: false })) {
+			ownedStateFile(`${path}-wal`);
+			copyFileSync(`${path}-wal`, `${snapshot}-wal`); chmodSync(`${snapshot}-wal`, 0o600);
+		}
+		if (JSON.stringify(fingerprint()) !== JSON.stringify(before)) return launchError("projectLaunchBusy");
+		// SQLite may create/rebuild WAL/SHM only inside this private snapshot, never beside the source.
+		db = new DatabaseSync(snapshot, { readOnly: true });
 		db.exec("BEGIN");
 		const schema = db.prepare("SELECT version FROM durable_schema WHERE singleton=1").get() as { version?: number } | undefined;
 		if (schema?.version !== CURRENT_SQLITE_SCHEMA_VERSION) return launchError("projectLaunchStateIncompatible");
@@ -150,7 +175,13 @@ export function validateProjectDatabase(path: string, target: LaunchTarget, expe
 	} catch (error) {
 		if (error instanceof Error && "code" in error && String(error.code).startsWith("projectLaunch")) throw error;
 		return launchError("projectLaunchStateIncompatible");
-	} finally { db?.close(); }
+	} finally {
+		try { db?.close(); }
+		finally {
+			try { if (directory) rmSync(directory, { recursive: true, force: true }); }
+			finally { release(); }
+		}
+	}
 }
 
 export function inspectProjectTarget(raw: LaunchTarget, options: ProjectStoreOptions = {}): TargetInspection {
@@ -231,7 +262,7 @@ export async function prepareProjectTarget(intent: LaunchIntent, context?: Porta
 				const staging = stagingFile(receipt);
 				if (!lstatSync(receipt.storePath, { throwIfNoEntry: false })) {
 					if (!staging || receipt.stateMode !== "forked") return launchError("projectLaunchInterrupted");
-					releaseStore = acquireFileMutex(`${receipt.storePath}.owner-lock.sqlite`);
+					releaseStore = acquireStoreLease(receipt.storePath);
 					if (lstatSync(`${receipt.storePath}.lock`, { throwIfNoEntry: false })) return launchError("projectLaunchBusy");
 					validateProjectDatabase(staging, receipt.target, receipt);
 					const staged = new DatabaseSync(staging);
@@ -258,7 +289,7 @@ export async function prepareProjectTarget(intent: LaunchIntent, context?: Porta
 		if (current.state === "uninitialized" && !context) return launchError("projectLaunchSourceRequired");
 		if (current.state === "uninitialized") {
 			stateDirectory(dirname(current.storePath));
-			releaseStore = acquireFileMutex(`${current.storePath}.owner-lock.sqlite`);
+			releaseStore = acquireStoreLease(current.storePath);
 			if (lstatSync(`${current.storePath}.lock`, { throwIfNoEntry: false })) return launchError("projectLaunchBusy");
 			current = inspectProjectTarget(intent.target, options);
 			if (current.physicalKey !== initialKey) return launchError("projectLaunchConflict");
