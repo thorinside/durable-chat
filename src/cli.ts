@@ -27,6 +27,7 @@ import { selectModel, type RuntimeNotice } from "./models.ts";
 import { rollbackChoices, rollbackSource } from "./rollback.ts";
 import type { InteractiveExit } from "./reboot.ts";
 import { forkLocalState } from "./state.ts";
+import { createHerdrReporter } from "./herdr.ts";
 
 const OPTIONS = {
 	store: { type: "string" as const },
@@ -382,10 +383,13 @@ async function main(): Promise<void> {
 		throw error;
 	}
 
+	let herdr: ReturnType<typeof createHerdrReporter>;
 	const runInteractive = async (mode: "plain" | "tui"): Promise<void> => {
+		herdr = createHerdrReporter();
 		let notice: RuntimeNotice | undefined;
 		for (;;) {
-			const exit = await (mode === "plain" ? interactive(runtime, notice) : runTui(runtime, notice));
+			const detach = await herdr?.watch(runtime);
+			const exit = await (mode === "plain" ? interactive(runtime, notice) : runTui(runtime, notice)).finally(detach);
 			notice = undefined;
 			if (exit === "quit") return;
 			if (exit === "reboot") runtime = await runtime.reboot();
@@ -518,7 +522,8 @@ async function main(): Promise<void> {
 				process.exitCode = 2;
 		}
 	} finally {
-		await runtime.close();
+		try { await runtime.close(); }
+		finally { await herdr?.close(); }
 	}
 }
 

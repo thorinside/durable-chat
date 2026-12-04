@@ -183,6 +183,16 @@ and [ACP stable v1 schema, schema-v1.33.0](https://github.com/agentclientprotoco
 The schema release number is **not** the ACP wire version or an ACP SDK version;
 no SDK dependency was added.
 
+## Herdr pane status
+
+Run `dchat` normally in a Herdr pane. The TUI and plain chat report `dchat` to
+Herdr's agent sidebar: working during a Main turn, idle when Main is ready
+(Herdr may show a finished turn as Done), and removed when you quit. ACP prompts
+sent to that same Main update the sidebar too. Background jobs don't change the
+pane status. This uses Herdr's custom agent
+reporting API, not `herdr agent start` or automatic session restore. If Herdr is
+unavailable, `dchat` still runs normally.
+
 ## ACP attachment to an already-running Main
 
 An open dchat runtime exposes only Main through a user-private Unix socket. The
