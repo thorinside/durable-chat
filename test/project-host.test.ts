@@ -15,7 +15,13 @@ import type { LaunchIntent } from "../src/project-launch-protocol.ts";
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 test("receipt host discovers only clean target configuration, reports exact readiness and closes on TERM", { timeout: 15_000 }, async (t) => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "project-host-")));
-	const home = join(dir, "home"), cwd = join(dir, "project"), ipc = join(dir, "ipc");
+	const home = join(dir, "home"), cwd = join(dir, "project"), ipc = mkdtempSync("/tmp/dc-");
+	let closeHost = async () => {};
+	t.after(async () => {
+		await closeHost();
+		rmSync(ipc, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true });
+	});
 	for (const path of [home, cwd, ipc, join(cwd, ".durable-chat"), join(cwd, ".pi")]) mkdirSync(path, { recursive: true, mode: 0o700 });
 	writeFileSync(join(cwd, ".durable-chat/config.yaml"), "provider: faux\ncodemode: false\nmcp:\n  enabled: true\n  servers: [probe]\n", { mode: 0o600 });
 	const observation = join(dir, "probe.json");
@@ -39,8 +45,12 @@ test("receipt host discovers only clean target configuration, reports exact read
 			DCHAT_PROJECT_PROOF: "fixture-private-proof", TMUX: "stale-server", SUBSTRATE_EXECUTION_TOKEN: "fake-forbidden-token" },
 		stdio: ["ignore", "pipe", "pipe"],
 	});
+	const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+	closeHost = async () => {
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		await closed;
+	};
 	let errors = ""; child.stderr.on("data", (data) => { errors += String(data); });
-	t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
 	const first = await Promise.race([
 		once(child.stdout, "data").then(([data]) => String(data)),
 		once(child, "exit").then(([code]) => { throw new Error(`Temporary host exited before ready (${code}): ${errors}`); }),

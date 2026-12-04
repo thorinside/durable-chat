@@ -259,14 +259,14 @@ test("context-only edits stay internal and edits beyond the completed cutoff rev
 		assert.ok(JSON.stringify(events).includes("completed edited context"));
 	} finally { await seeded.close(context); }
 	// Exercise actual owner/socket history replay, not just the projection helper.
-	const ipc = join(env.dir, "isolated-ipc"), config = join(env.dir, "offline.yaml");
-	mkdirSync(ipc, { mode: 0o700 });
+	const ipc = mkdtempSync("/tmp/dc-"), config = join(env.dir, "offline.yaml");
 	writeFileSync(config, "provider: faux\ncodemode: false\nmcp:\n  enabled: false\n");
 	const oldIpc = process.env.DCHAT_IPC_DIR;
 	process.env.DCHAT_IPC_DIR = ipc;
 	let owner: AppRuntime | undefined;
 	try {
 		owner = await openRuntime({ cwd: env.cwd, storePath: imported, configPath: config, withMcp: false });
+		assert.equal(owner.acpError, undefined);
 		const socket = createConnection(ownerAddress(imported)), observed: unknown[] = [];
 		const pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>();
 		let next = 0;
@@ -288,8 +288,11 @@ test("context-only edits stay internal and edits beyond the completed cutoff rev
 			assert.ok(!JSON.stringify(observed).includes("private replacement"));
 		} finally { socket.destroy(); }
 	} finally {
-		await owner?.close();
-		if (oldIpc === undefined) delete process.env.DCHAT_IPC_DIR; else process.env.DCHAT_IPC_DIR = oldIpc;
+		try { await owner?.close(); }
+		finally {
+			if (oldIpc === undefined) delete process.env.DCHAT_IPC_DIR; else process.env.DCHAT_IPC_DIR = oldIpc;
+			rmSync(ipc, { recursive: true, force: true });
+		}
 	}
 
 	const source = new ProjectLaunchSource(() => runtime, env.options);

@@ -19,13 +19,15 @@ import { inspectProjectTarget, mainIdForStore, resolveProjectTarget, storeIdenti
 import { parseLiveTargetEvidence, type LaunchTarget } from "../src/project-launch-protocol.ts";
 
 function fixture(t: TestContext) {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), "project-target-"))), cwd = join(dir, "project"), ipc = join(dir, "ipc");
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "project-target-"))), cwd = join(dir, "project");
+	// Keep IPC independent of macOS's long TMPDIR; store/config paths stay realistic.
+	const ipc = mkdtempSync("/tmp/dc-");
 	for (const path of [cwd, ipc, join(cwd, ".durable-chat"), join(cwd, "state")]) mkdirSync(path, { recursive: true, mode: 0o700 });
 	const storePath = join(cwd, "state/custom.sqlite"), config = join(cwd, ".durable-chat/config.yaml");
 	writeFileSync(config, "provider: faux\ncodemode: false\nstore: state/custom.sqlite\nmcp:\n  enabled: false\n", { mode: 0o600 });
 	const target: LaunchTarget = { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd, routeRevision: "route-one" };
 	const old = process.env.DCHAT_IPC_DIR; process.env.DCHAT_IPC_DIR = ipc;
-	t.after(() => { if (old === undefined) delete process.env.DCHAT_IPC_DIR; else process.env.DCHAT_IPC_DIR = old; rmSync(dir, { recursive: true, force: true }); });
+	t.after(() => { if (old === undefined) delete process.env.DCHAT_IPC_DIR; else process.env.DCHAT_IPC_DIR = old; rmSync(ipc, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); });
 	return { dir, cwd, storePath, config, target, options: { registryDir: join(dir, "registry") } };
 }
 function contents(path: string): unknown {
@@ -45,6 +47,8 @@ test("real custom-store owner and CLI return only read-only live evidence; repla
 	const env = fixture(t), alias = join(env.dir, "project-alias"); symlinkSync(env.cwd, alias);
 	const runtime = await openRuntime({ cwd: alias, storePath: env.storePath, withMcp: false });
 	try {
+		assert.ok(Buffer.byteLength(ownerAddress(env.storePath)) < 104, "fixture socket path must fit Darwin sun_path including its NUL terminator");
+		assert.equal(runtime.acpError, undefined);
 		const before = contents(env.cwd), owner = runtime.projectLaunch.hint()!;
 		// Same-process owner validation and a separate CLI both bypass the disk-only validator.
 		const evidence = await inspectProjectTargetForLaunch(env.target, env.options);
@@ -76,6 +80,7 @@ test("real custom-store owner and CLI return only read-only live evidence; repla
 		await runtime.close();
 		const replacementOwner = await openRuntime({ cwd: env.cwd, storePath: env.storePath, withMcp: false });
 		try {
+			assert.equal(replacementOwner.acpError, undefined);
 			const fresh = await inspectProjectTargetForLaunch(env.target, env.options);
 			assert.equal(fresh.state, "live"); assert.notEqual((fresh as any).runtimeId, owner.runtimeId);
 			const replacementRpc = connect(ownerAddress(env.storePath));
@@ -99,7 +104,9 @@ test("connected legacy or replacement owners never turn discovery into ready or 
 			socket.write(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result }) + "\n");
 		}, () => socket.destroy());
 	});
-	const address = ownerAddress(env.storePath); await new Promise<void>((resolve) => server.listen(address, resolve)); chmodSync(address, 0o600);
+	const address = ownerAddress(env.storePath);
+	assert.ok(Buffer.byteLength(address) < 104, "fixture socket path must fit Darwin sun_path including its NUL terminator");
+	await new Promise<void>((resolve) => server.listen(address, resolve)); chmodSync(address, 0o600);
 	try {
 		const before = contents(env.cwd);
 		await assert.rejects(inspectProjectTargetForLaunch(env.target, env.options), /supported/);
