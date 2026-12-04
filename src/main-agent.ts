@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Cursor, EntryRecord, LiveState, UserInput } from "@earendil-works/pi-durable";
+import { seedProjection } from "./project-seed-entry.ts";
 
 /** The local IPC peer is trusted as the Unix owner. Substrate must construct this from authenticated context, never model input. */
 export type AgentOrigin = {
@@ -210,8 +211,11 @@ export function decodeMainCursor(value: string, secret: Buffer, scope: string): 
 
 /** Text-only committed native messages. Deliberately excludes system, reasoning, tool arguments and tool output. */
 export function mainReadEntry(entry: EntryRecord) {
-	if (!["pi.user", "pi.assistant", AGENT_MESSAGE_KIND].includes(entry.kind)) return [];
-	const origin = entry.kind === AGENT_MESSAGE_KIND ? parseAgentOrigin((entry.data as { origin?: unknown })?.origin) : undefined;
+	const imported = seedProjection(entry);
+	if (imported?.visibility === "internal") return [];
+	if (!imported && !["pi.user", "pi.assistant", AGENT_MESSAGE_KIND].includes(entry.kind)) return [];
+	const origin = imported?.visibility === "agent" ? parseAgentOrigin(imported.historicalOrigin)
+		: entry.kind === AGENT_MESSAGE_KIND ? parseAgentOrigin((entry.data as { origin?: unknown })?.origin) : undefined;
 	const content = (entry.model ?? []).flatMap((message) => {
 		if (message.role !== "user" && message.role !== "assistant") return [];
 		const body = message.role === "user" ? agentMessageBody(message.content, origin) : message.content;
@@ -219,8 +223,8 @@ export function mainReadEntry(entry: EntryRecord) {
 	}).join("\n");
 	if (!content) return [];
 	return [{
-		id: String(entry.id), role: origin ? "agent" : entry.kind === "pi.user" ? "human" : "assistant",
+		id: String(entry.id), role: origin ? "agent" : entry.kind === "pi.user" || imported?.visibility === "human" ? "human" : "assistant",
 		text: content.slice(0, MAX_READ_TEXT), truncated: content.length > MAX_READ_TEXT,
-		...(origin ? { origin, requestId: (entry.data as { requestId: string }).requestId } : {}),
+		...(origin ? { origin, requestId: imported ? imported.historicalRequestId : (entry.data as { requestId: string }).requestId } : {}),
 	}];
 }

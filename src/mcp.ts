@@ -1,13 +1,16 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
-import type { Extension, ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import type { Extension, ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 type JsonObject = Record<string, unknown>;
 import type { Schema } from "@earendil-works/pi-schema";
 import { int, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { McpClient, StdioTransport, StreamableHttpTransport, toLlmContent } from "@earendil-works/pi-mcp";
 import type { CallToolResult, Tool as McpTool } from "@earendil-works/pi-mcp";
+import type { ProjectLaunchSource } from "./project-source.ts";
+import { callProjectLaunch } from "./project-launch-mcp.ts";
+import { PROJECT_LAUNCH_TOOL } from "./project-launch-protocol.ts";
 
 export type McpServerEntry = {
 	type?: string;
@@ -110,8 +113,10 @@ function serverToolName(toolName: string): string {
 }
 
 /** Three tools that cover the whole Substrate surface without offering 249 separate schemas. */
-function substrateGateway(client: McpClient, timeoutMs: number, redact = false): ToolRegistration[] {
-	const call = async (name: string, args: JsonObject) => client.callTool(name, args, { timeoutMs });
+export function substrateGateway(client: McpClient, timeoutMs: number, redact = false, projectLaunch?: ProjectLaunchSource, endpoint?: string): ToolRegistration[] {
+	const call = async (name: string, args: JsonObject, api?: Pick<ToolExecutionApi, "conversationId">) => name === PROJECT_LAUNCH_TOOL
+		? callProjectLaunch(client, args, api?.conversationId === ROOT_CONVERSATION_ID ? projectLaunch : undefined, endpoint, timeoutMs)
+		: client.callTool(name, args, { timeoutMs });
 	const search = defineTool({
 		name: "substrate_search",
 		description: "Search the Substrate MCP tool catalog. Start here when you need Substrate state or an operation.",
@@ -145,9 +150,9 @@ function substrateGateway(client: McpClient, timeoutMs: number, redact = false):
 		description: "Invoke one Substrate MCP tool by exact name with a JSON args object. Describe it first.",
 		parameters: obj({ name: str({ minLength: 1 }), args: opt(map(unknown())) }),
 		replay: "unsafe",
-		execute: async (args) => {
+		execute: async (args, api) => {
 			try {
-				const result = await call(args.name, (args.args ?? {}) as JsonObject);
+				const result = await call(args.name, (args.args ?? {}) as JsonObject, api);
 				return { output: llmOutput(result), ...(result.isError === true ? { isError: true } : {}) };
 			} catch (error) {
 				return { output: [{ type: "text" as const, text: `Substrate call failed: ${errorText(error, redact)}` }], isError: true };
@@ -157,7 +162,7 @@ function substrateGateway(client: McpClient, timeoutMs: number, redact = false):
 	return [search, describe, invoke];
 }
 
-function directTools(client: McpClient, server: string, tools: readonly McpTool[], timeoutMs: number, redact = false): ToolRegistration[] {
+export function directTools(client: McpClient, server: string, tools: readonly McpTool[], timeoutMs: number, redact = false): ToolRegistration[] {
 	return tools.map((tool) => defineTool({
 		name: serverToolName(`${server}__${tool.name}`),
 		description: tool.description ?? `${server} MCP tool ${tool.name}`,
@@ -193,6 +198,8 @@ export async function connectMcp(options: {
 	/** Literal, session-owned ACP entries: no discovery, expansion or implicit server selection. */
 	entries?: Record<string, McpServerEntry>;
 	redactErrors?: boolean;
+	/** Host-only lazy binding; never derived from tool arguments or forwarded to other MCP services. */
+	projectLaunch?: ProjectLaunchSource;
 } = {}): Promise<McpSetup> {
 	const notes: string[] = [];
 	const servers = options.entries === undefined ? options.servers ?? (process.env.DURABLE_MCP_SERVERS ?? "substrate").split(",").map((name) => name.trim()).filter(Boolean) : Object.keys(options.entries);
@@ -233,11 +240,12 @@ export async function connectMcp(options: {
 			const isSubstrate = name === "substrate" && tools.some((tool) => tool.name === "search_tool");
 			let registrations: ToolRegistration[];
 			if (isSubstrate) {
-				registrations = substrateGateway(client, timeoutMs, options.redactErrors);
+				registrations = substrateGateway(client, timeoutMs, options.redactErrors, options.projectLaunch, entry.url === undefined ? undefined : expand(entry.url));
 				const extras = wantedTools.length === 0
 					? []
 					: tools.filter((tool) => wantedTools.includes(tool.name) && tool.name !== "search_tool" && tool.name !== "get_tool");
-				registrations.push(...directTools(client, name, extras, timeoutMs, options.redactErrors));
+				// Launch stays behind the bound gateway: a direct duplicate would bypass the host proof phases.
+				registrations.push(...directTools(client, name, extras.filter((tool) => tool.name !== PROJECT_LAUNCH_TOOL), timeoutMs, options.redactErrors));
 			} else {
 				const selected = wantedTools.length === 0 ? tools.slice(0, 20) : tools.filter((tool) => wantedTools.includes(tool.name));
 				registrations = directTools(client, name, selected, timeoutMs, options.redactErrors);
