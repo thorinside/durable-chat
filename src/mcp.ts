@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { defineExtension, defineTool, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { Extension, ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import type { Extension, ToolRegistration } from "@earendil-works/pi-durable";
 type JsonObject = Record<string, unknown>;
 import type { Schema } from "@earendil-works/pi-schema";
 import { int, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
@@ -114,8 +114,9 @@ function serverToolName(toolName: string): string {
 
 /** Three tools that cover the whole Substrate surface without offering 249 separate schemas. */
 export function substrateGateway(client: McpClient, timeoutMs: number, redact = false, projectLaunch?: ProjectLaunchSource, endpoint?: string): ToolRegistration[] {
-	const call = async (name: string, args: JsonObject, api?: Pick<ToolExecutionApi, "conversationId">) => name === PROJECT_LAUNCH_TOOL
-		? callProjectLaunch(client, args, api?.conversationId === ROOT_CONVERSATION_ID ? projectLaunch : undefined, endpoint, timeoutMs)
+	// Each extension closes over its owning runtime. A local background conversation is not a different store owner.
+	const call = async (name: string, args: JsonObject) => name === PROJECT_LAUNCH_TOOL
+		? callProjectLaunch(client, args, projectLaunch, endpoint, timeoutMs)
 		: client.callTool(name, args, { timeoutMs });
 	const search = defineTool({
 		name: "substrate_search",
@@ -150,9 +151,9 @@ export function substrateGateway(client: McpClient, timeoutMs: number, redact = 
 		description: "Invoke one Substrate MCP tool by exact name with a JSON args object. Describe it first.",
 		parameters: obj({ name: str({ minLength: 1 }), args: opt(map(unknown())) }),
 		replay: "unsafe",
-		execute: async (args, api) => {
+		execute: async (args) => {
 			try {
-				const result = await call(args.name, (args.args ?? {}) as JsonObject, api);
+				const result = await call(args.name, (args.args ?? {}) as JsonObject);
 				return { output: llmOutput(result), ...(result.isError === true ? { isError: true } : {}) };
 			} catch (error) {
 				return { output: [{ type: "text" as const, text: `Substrate call failed: ${errorText(error, redact)}` }], isError: true };

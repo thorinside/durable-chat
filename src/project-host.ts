@@ -29,8 +29,10 @@ export async function hostProject(id: string): Promise<void> {
 	const receipt = verifyProjectHostReceipt(id);
 	const original = { ...process.env };
 	const base = projectHostEnvironment(original);
+	// Discovery also has process.env fallbacks (notably DURABLE_MCP_CONFIG). Clean those before any config read.
+	for (const name of Object.keys(process.env)) if (!(name in base)) delete process.env[name];
+	Object.assign(process.env, base);
 	const environment = projectHostEnvironment(original, configuredAuthVariables(receipt.storePath, receipt.cwd, base));
-	for (const name of Object.keys(process.env)) if (!(name in environment)) delete process.env[name];
 	Object.assign(process.env, environment);
 	process.chdir(receipt.cwd);
 	const runtime = await openRuntime({ storePath: receipt.storePath, cwd: receipt.cwd, announceOwner: true, redactErrors: true });

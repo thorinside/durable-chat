@@ -6,7 +6,7 @@ import { directTools, substrateGateway } from "../src/mcp.ts";
 import { PROJECT_LAUNCH_META, PROJECT_LAUNCH_TOOL, ProjectLaunchError, type LaunchIntent } from "../src/project-launch-protocol.ts";
 import { callProjectLaunch } from "../src/project-launch-mcp.ts";
 
-test("only actual invoking Main gets the host wrapper; background jobs/foreign MCP calls never get source identity or proof", async () => {
+test("local agents use their owning runtime's source; unbound and foreign MCP calls never receive it", async () => {
 	const source = { mainId: `main:${"a".repeat(32)}`, runtimeId: randomUUID() };
 	const projectId = randomUUID(), requestId = randomUUID();
 	const value: LaunchIntent = { version: 1, launchId: randomUUID(), requestId, challenge: "a".repeat(64), issuedAt: Date.now(), expiresAt: Date.now() + 60_000, audience: "https://control.invalid/mcp", creator: { kind: "apiKey", id: randomUUID() }, selectors: { projectId }, source, target: { workspaceId: randomUUID(), projectId, checkoutId: randomUUID(), runnerId: randomUUID(), cwd: "/tmp/fixture-only-no-io", routeRevision: "one" } };
@@ -27,9 +27,10 @@ test("only actual invoking Main gets the host wrapper; background jobs/foreign M
 	};
 	const invoke = substrateGateway(client as never, 1000, false, binding as never, value.audience).find((tool) => tool.name === "substrate_call")!;
 	const input = { name: PROJECT_LAUNCH_TOOL, args: { projectId, requestId } };
-	const background = await invoke.execute(input, { conversationId: 2 } as never, context);
-	assert.equal(background.isError, true);
-	assert.ok(JSON.stringify(background).includes("projectLaunchSourceRequired"));
+	const unbound = substrateGateway(client as never, 1000, false, undefined, value.audience).find((tool) => tool.name === "substrate_call")!;
+	const missing = await unbound.execute(input, { conversationId: 2 } as never, context);
+	assert.equal(missing.isError, true);
+	assert.ok(JSON.stringify(missing).includes("projectLaunchSourceRequired"));
 	assert.equal(hintCalls, 0); assert.equal(proofCalls, 0);
 	assert.ok(calls.every((call) => call.meta === undefined));
 	await invoke.execute({ name: "get_ticket", args: { id: randomUUID() } }, { conversationId: 1 } as never, context);
@@ -38,9 +39,13 @@ test("only actual invoking Main gets the host wrapper; background jobs/foreign M
 	await external.execute(input.args, { conversationId: 1 } as never, context);
 	assert.equal(hintCalls, 0); assert.equal(proofCalls, 0);
 	assert.ok(calls.every((call) => call.meta === undefined));
+	const background = await invoke.execute(input, { conversationId: 2 } as never, context);
+	assert.equal(background.isError, undefined);
+	assert.equal(hintCalls, 1); assert.equal(proofCalls, 1);
+	assert.deepEqual(calls.at(-1)!.meta[PROJECT_LAUNCH_META].proof.source, source);
 	const main = await invoke.execute(input, { conversationId: 1 } as never, context);
 	assert.equal(main.isError, undefined);
-	assert.equal(hintCalls, 1); assert.equal(proofCalls, 1);
+	assert.equal(hintCalls, 2); assert.equal(proofCalls, 2);
 	assert.equal(calls.at(-1)!.meta[PROJECT_LAUNCH_META].phase, "commit");
 	assert.ok(!JSON.stringify(main).includes(privateCapability));
 	assert.ok(calls.every((call) => !JSON.stringify(call.args).includes(privateCapability)));
