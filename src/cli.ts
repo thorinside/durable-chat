@@ -28,6 +28,10 @@ import { rollbackChoices, rollbackSource } from "./rollback.ts";
 import type { InteractiveExit } from "./reboot.ts";
 import { forkLocalState } from "./state.ts";
 import { createHerdrReporter } from "./herdr.ts";
+import { PROJECT_HELPER_VERSION, PROJECT_TARGET_VALIDATION_VERSION, errorResult, launchError, parseIntent, parseTarget } from "./project-launch-protocol.ts";
+import { loadProjectReceipt, prepareProjectTarget } from "./project-state.ts";
+import { hostProject } from "./project-host.ts";
+import { inspectProjectTargetForLaunch } from "./project-target.ts";
 
 const OPTIONS = {
 	store: { type: "string" as const },
@@ -36,6 +40,7 @@ const OPTIONS = {
 	config: { type: "string" as const },
 	endpoint: { type: "string" as const },
 	"sessions-dir": { type: "string" as const },
+	"launch-id": { type: "string" as const },
 	force: { type: "boolean" as const, default: false },
 	local: { type: "boolean" as const, default: false },
 	plain: { type: "boolean" as const, default: false },
@@ -313,6 +318,27 @@ async function main(): Promise<void> {
 		return;
 	}
 	const command = positionals[0];
+	if (command === "project") {
+		try {
+			if (positionals.length !== 2 || Object.entries(values).some(([key, value]) => key !== "launch-id" && value !== undefined && value !== false)) launchError("projectLaunchInvalid");
+			const sub = positionals[1];
+			if ((sub === "host" || sub === "receipt") !== (values["launch-id"] !== undefined)) launchError("projectLaunchInvalid");
+			if (sub === "protocol") { process.stdout.write(`${JSON.stringify({ version: PROJECT_HELPER_VERSION, projectLaunch: 1, projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION, sourceProof: "ownerIntent", host: "receipt" })}\n`); return; }
+			if (sub === "host") { await hostProject(values["launch-id"]!); return; }
+			if (sub === "receipt") { process.stdout.write(`${JSON.stringify(loadProjectReceipt(values["launch-id"]!))}\n`); return; }
+			if (sub !== "inspect" && sub !== "prepare") launchError("projectLaunchInvalid");
+			let bytes = 0, text = "";
+			for await (const chunk of process.stdin) { bytes += Buffer.byteLength(chunk); if (bytes > 64 * 1024) launchError("projectLaunchInvalid"); text += String(chunk); }
+			let input: unknown;
+			try { input = JSON.parse(text); } catch { launchError("projectLaunchInvalid"); }
+			const result = sub === "inspect" ? await inspectProjectTargetForLaunch(parseTarget(input)) : await (async () => {
+				if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || !("intent" in input)) return launchError("projectLaunchInvalid");
+				return prepareProjectTarget(parseIntent(input.intent));
+			})();
+			process.stdout.write(`${JSON.stringify(result)}\n`);
+		} catch (error) { process.stdout.write(`${JSON.stringify(errorResult(error))}\n`); process.exitCode = 1; }
+		return;
+	}
 	if (command === "config") {
 		runConfigCommand(positionals.slice(1), {
 			...(values.config === undefined ? {} : { configPath: values.config }),

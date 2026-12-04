@@ -21,6 +21,9 @@ import type {
 import { resolveConfig } from "./config.ts";
 import type { AppRuntime } from "./harness.ts";
 import { PACKAGE_VERSION } from "./version.ts";
+import { loadedProjectBinding, mainIdForStore, registeredProjectIdentity, storeIdentity, validateOwnedProjectTarget } from "./project-state.ts";
+import { PROJECT_LAUNCH_VERSION, PROJECT_TARGET_VALIDATION_VERSION, parseTargetValidationRequest, launchError, errorResult } from "./project-launch-protocol.ts";
+import { seedProjection } from "./project-seed-entry.ts";
 import {
 	AGENT_ACCESS_PROMPT_VERSION,
 	AGENT_MESSAGE_KIND,
@@ -106,7 +109,7 @@ export function ownerAddress(store: string, directory?: string): string {
 	);
 }
 
-function assertOwnerSocket(address: string): void {
+export function assertOwnerSocket(address: string): void {
 	const stat = lstatSync(address);
 	if (
 		!stat.isSocket() ||
@@ -126,6 +129,8 @@ export type ListedMain = {
 	status?: ReturnType<typeof mainStatus>;
 	agentMessaging?: number;
 	agentAccessPrompt?: number;
+	projectLaunch?: { version: 1; runtimeId: string };
+	projectTargetValidation?: 1;
 };
 
 /** Ask one endpoint which Main it serves. A dead or silent endpoint has none. */
@@ -168,8 +173,11 @@ function probeMain(endpoint: string): Promise<ListedMain[]> {
 												...(typeof session._meta?.[SHARED_MAIN]?.model === "string"
 													? { model: session._meta[SHARED_MAIN].model }
 													: {}),
+												...(session._meta?.[SHARED_MAIN]?.projectTargetValidation === PROJECT_TARGET_VALIDATION_VERSION ? { projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION } : {}),
 												status: session._meta?.[SHARED_MAIN]?.status,
 												agentMessaging: session._meta?.[SHARED_MAIN]?.agentMessaging,
+												...(session._meta?.[SHARED_MAIN]?.projectLaunch?.version === 1 && typeof session._meta[SHARED_MAIN].projectLaunch.runtimeId === "string"
+													? { projectLaunch: session._meta[SHARED_MAIN].projectLaunch } : {}),
 												...(session._meta?.[SHARED_MAIN]?.agentAccessPrompt === AGENT_ACCESS_PROMPT_VERSION
 													? { agentAccessPrompt: AGENT_ACCESS_PROMPT_VERSION }
 													: {}),
@@ -246,12 +254,14 @@ export function entryUpdates(
 	toolIds = new Map<string, string>(),
 ): RecordValue[] {
 	if (entry.kind === "pi.system") return [];
+	const imported = seedProjection(entry);
+	const historicalOrigin = imported?.visibility === "agent" ? imported.historicalOrigin : undefined;
 	const result: RecordValue[] = [];
 	for (const [index, message] of (entry.model ?? []).entries()) {
 		const id = `entry:${entry.id}:${index}`;
 		if (message.role === "user" || message.role === "assistant") {
 			const value = text(message.content);
-			if (value)
+			if (value && imported?.visibility !== "internal")
 				result.push({
 					sessionUpdate:
 						message.role === "user"
@@ -259,11 +269,13 @@ export function entryUpdates(
 							: "agent_message_chunk",
 					messageId: id,
 					content: { type: "text", text: value },
-					...(entry.kind === AGENT_MESSAGE_KIND ? { _meta: { [SHARED_MAIN]: { agentOrigin: entry.data } } } : {}),
+					...(entry.kind === AGENT_MESSAGE_KIND ? { _meta: { [SHARED_MAIN]: { agentOrigin: entry.data } } }
+						: historicalOrigin ? { _meta: { [SHARED_MAIN]: { agentOrigin: { origin: historicalOrigin, requestId: imported?.historicalRequestId }, historical: true } } } : {}),
 				});
 			if (message.role === "assistant")
 				for (const [blockIndex, block] of message.content.entries())
 					if (block.type === "toolCall") {
+						if (imported?.visibility === "internal") { toolIds.delete(block.id); continue; }
 						const toolCallId = `call:${entry.id}:${index}:${blockIndex}`;
 						toolIds.set(block.id, toolCallId);
 						result.push({
@@ -278,18 +290,17 @@ export function entryUpdates(
 					}
 		} else if (message.role === "toolResult") {
 			const toolCallId = toolIds.get(message.toolCallId);
-			if (!toolCallId)
+			if (!toolCallId) {
+				if (imported?.visibility === "internal") continue;
 				throw new Error("Main tool result has no preceding native call");
+			}
 			result.push({
 				sessionUpdate: "tool_call_update",
 				toolCallId,
 				status: message.isError ? "failed" : "completed",
-				content: [
-					{
-						type: "content",
-						content: { type: "text", text: text(message.content) },
-					},
-				],
+				...(imported?.visibility === "internal" ? {} : { content: [
+					{ type: "content", content: { type: "text", text: text(message.content) } },
+				] }),
 			});
 		}
 	}
@@ -306,9 +317,9 @@ export async function serveMain(
 	runtime: AppRuntime,
 ): Promise<() => Promise<void>> {
 	const address = ownerAddress(runtime.storePath);
-	const db = statSync(runtime.storePath);
-	const sessionId = `main:${hash(`${realpathSync(runtime.storePath)}:${db.ino}:${db.birthtimeMs}`).slice(0, 32)}`;
+	const sessionId = mainIdForStore(runtime.storePath);
 	const runtimeId = randomUUID();
+	const loadedTarget = { mainId: sessionId, runtimeId, storeIdentity: storeIdentity(runtime.storePath), binding: await loadedProjectBinding(runtime), registeredIdentity: registeredProjectIdentity(runtime.storePath) };
 	// The public runtime ID identifies the owner for cancellation, not for signing cursors.
 	const cursorSecret = randomBytes(32);
 	const agentAnchors = new Map<string, { minEntryId: number; skipRequestId?: string }>();
@@ -516,6 +527,8 @@ export async function serveMain(
 									version: 1,
 									agentMessaging: AGENT_MESSAGING_VERSION,
 									agentReadLatest: AGENT_READ_LATEST_VERSION,
+									projectLaunch: PROJECT_LAUNCH_VERSION,
+									projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION,
 									...(runtime.onAccessRequest ? { agentAccessPrompt: AGENT_ACCESS_PROMPT_VERSION } : {}),
 								},
 							},
@@ -546,6 +559,8 @@ export async function serveMain(
 													model: runtime.modelLabel,
 													status,
 													agentMessaging: AGENT_MESSAGING_VERSION,
+													projectLaunch: { version: PROJECT_LAUNCH_VERSION, runtimeId },
+													projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION,
 													...(runtime.onAccessRequest ? { agentAccessPrompt: AGENT_ACCESS_PROMPT_VERSION } : {}),
 												},
 											},
@@ -559,6 +574,21 @@ export async function serveMain(
 						"Creation disabled: attach existing Main using session/list and session/load",
 					);
 				mainSessionCheck(params.sessionId, sessionId);
+				if (method === "session/project_target_validate") {
+					try {
+						if (!sharedMain) launchError("projectLaunchUnsupported");
+						const request = parseTargetValidationRequest(params);
+						if (request.expectedRuntimeId !== runtimeId) launchError("projectLaunchConflict");
+						reply(validateOwnedProjectTarget(runtime, loadedTarget, request.target));
+					} catch (error) { reply(errorResult(error)); }
+					return;
+				}
+				if (method === "session/project_launch") {
+					if (!sharedMain) throw new Error("Initialize shared Main before project launch");
+					try { reply(await runtime.projectLaunch.execute(params.intent, params.proof)); }
+					catch (error) { reply(errorResult(error)); }
+					return;
+				}
 				if (method === "session/status") {
 					reply(mainStatus(await runtime.harness.snapshot(LiveDoc, runtime.root.id, runtime.context), Date.now()));
 					return;
@@ -842,7 +872,9 @@ export async function serveMain(
 			resolve();
 		});
 	});
+	runtime.projectLaunch.bind(sessionId, runtimeId);
 	return async () => {
+		runtime.projectLaunch.unbind();
 		for (const socket of sockets) socket.destroy();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		try {

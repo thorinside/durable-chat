@@ -125,7 +125,9 @@ test("a missing or invalid source leaves local state and configuration untouched
 	assert.equal(paths.run("state", "fork").status, 1);
 	assert.equal(existsSync(paths.storePath), false);
 	assert.equal(readFileSync(paths.localConfig, "utf8"), localText);
-	assert.deepEqual(readdirSync(join(paths.cwd, ".durable-chat")), ["config.yaml"]);
+	// Permanent owner coordination is outside this source/project directory.
+	assert.deepEqual(readdirSync(join(paths.cwd, ".durable-chat")).sort(), ["config.yaml"]);
+	assert.equal(existsSync(`${paths.storePath}.lock`), false);
 });
 
 test("state fork accepts an explicit source and refuses to copy an already selected local store onto itself", (t) => {

@@ -1,4 +1,7 @@
-import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { acquireStoreLease } from "./project-launch-lock.ts";
+import { ProjectLaunchSource } from "./project-source.ts";
+import { assertManagedStoreAvailable } from "./project-state.ts";
 import { dirname, resolve } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Context } from "@earendil-works/chord/context";
@@ -137,41 +140,51 @@ export class StoreInUseError extends Error {
 	}
 }
 
-/** One process owns a store; a stale lock from a dead pid is reclaimed. */
+/** Kernel lease is authoritative. The legacy PID file is retained only for diagnostics/focus. */
 export function acquireStoreLock(storePath: string): () => void {
-	const lockPath = `${storePath}.lock`;
 	mkdirSync(dirname(storePath), { recursive: true });
-	for (let attempt = 0; attempt < 2; attempt++) {
+	assertManagedStoreAvailable(storePath);
+	const lockPath = `${storePath}.lock`;
+	const owner = (): number | undefined => {
 		try {
-			const fd = openSync(lockPath, "wx");
-			writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-			closeSync(fd);
-			return () => {
-				try {
-					unlinkSync(lockPath);
-				} catch {
-					// Already gone.
-				}
-			};
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			let pid: number | undefined;
-			try {
-				pid = (JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: number }).pid;
-			} catch {
-				pid = undefined;
-			}
-			if (pid !== undefined && isAlive(pid)) {
-				throw new StoreInUseError(storePath, pid);
-			}
-			try {
-				unlinkSync(lockPath);
-			} catch {
-				// Another opener removed it.
-			}
-		}
+			const info = lstatSync(lockPath);
+			if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())) return undefined;
+			const pid = (JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: number }).pid;
+			return Number.isSafeInteger(pid) && pid! > 0 ? pid : undefined;
+		} catch { return undefined; }
+	};
+	let release: () => void;
+	try { release = acquireStoreLease(storePath); }
+	catch (error) {
+		const pid = owner();
+		if (pid !== undefined && isAlive(pid)) throw new StoreInUseError(storePath, pid);
+		throw error;
 	}
-	throw new Error(`Could not lock the store ${storePath}.`);
+	try {
+		// Path leases cannot serialize hard-link aliases of one inode. Ordinary owners never admit them.
+		const store = statSync(storePath, { throwIfNoEntry: false });
+		if (store && store.nlink !== 1) throw new Error("Unsafe store hard links; ordinary ownership requires one database path.");
+		if (lstatSync(lockPath, { throwIfNoEntry: false })) {
+			const pid = owner();
+			// An empty/invalid marker can be an old binary still creating its lease. Never steal it.
+			if (pid === undefined) throw new Error("Legacy store ownership is ambiguous; stop old clients and repair its marker offline.");
+			if (isAlive(pid)) throw new StoreInUseError(storePath, pid);
+			unlinkSync(lockPath); // All upgraded contenders hold the same permanent kernel mutex.
+		}
+		const fd = openSync(lockPath, "wx", 0o600);
+		let identity: ReturnType<typeof fstatSync>;
+		try { writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() })); identity = fstatSync(fd); }
+		finally { closeSync(fd); }
+		let closed = false;
+		return () => {
+			if (closed) return;
+			closed = true;
+			try {
+				const current = lstatSync(lockPath, { throwIfNoEntry: false });
+				if (current?.ino === identity.ino && current.dev === identity.dev) unlinkSync(lockPath);
+			} finally { release(); }
+		};
+	} catch (error) { release(); throw error; }
 }
 
 function isAlive(pid: number): boolean {
@@ -198,6 +211,8 @@ export type AppRuntime = {
 	mcpNotes: string[];
 	/** Why this runtime serves no ACP attachment; absent while it does. */
 	acpError?: string;
+	/** Runtime-private source consent; never persisted in an agent document or exposed as a model tool. */
+	projectLaunch: ProjectLaunchSource;
 	/** Optional interactive terminal handler for in-window Approve/Deny Main access prompts. */
 	onAccessRequest?: (request: MainAccessPromptRequest, signal: AbortSignal) => Promise<MainAccessPromptDecision>;
 	mcpAttempted: boolean;
@@ -263,6 +278,8 @@ async function openConfiguredRuntime(
 	let harness: Harness | undefined;
 	let closeAcp: (() => Promise<void>) | undefined;
 	let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
+	let app: AppRuntime;
+	const projectLaunch = new ProjectLaunchSource(() => app);
 	try {
 		const setup = await setupProviders(config);
 		const mcpSetup = withMcp
@@ -271,7 +288,7 @@ async function openConfiguredRuntime(
 				servers: config.mcp.servers,
 				tools: options.mcpServers === undefined ? config.mcp.tools : [],
 				verbose: options.verbose === true,
-				cwd, entries: options.mcpServers, redactErrors: options.redactErrors,
+				cwd, entries: options.mcpServers, redactErrors: options.redactErrors, projectLaunch,
 			})
 			: { extensions: [] as Extension[], notes: [] as string[], close: async () => undefined };
 		mcp = mcpSetup;
@@ -418,7 +435,8 @@ async function openConfiguredRuntime(
 				}
 			}
 		};
-		const app: AppRuntime = {
+		app = {
+			projectLaunch,
 			harness,
 			root,
 			context,
