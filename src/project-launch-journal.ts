@@ -1,0 +1,133 @@
+import { randomUUID } from "node:crypto";
+import { closeSync, lstatSync, openSync, readSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
+import { projectRegistryDirectory, type ProjectStoreOptions } from "./project-state.ts";
+import { canonical, errorResult, isProjectLaunchCode, keys, launchError, object, parseSource, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
+
+export const JOURNAL_PROTOCOL = { version: 1, projectJournal: 1 } as const;
+const STAGES = ["protocol", "inspect", "prepare", "host", "reconcile", "observe"] as const;
+const OUTCOMES = ["started", "succeeded", "failed", "unknown"] as const;
+const PATHS = ["cwd", "storePath", "acpEndpoint", "serverLocation", "serverSocket"] as const;
+export type JournalPaths = Partial<Record<typeof PATHS[number], string>>;
+export type LaunchJournalEvent = {
+	version: 1; eventId: string; launchId: string; requestId?: string; projectId?: string; checkoutId?: string; commandId?: string; inspectionRef?: string;
+	stage: typeof STAGES[number]; outcome: typeof OUTCOMES[number]; at: number; errorCode?: ProjectLaunchCode; paths?: JournalPaths;
+};
+export type HostObservation = {
+	version: 1; launchId: string; mainId: string; runtimeId: string; hostPid: number; observedAt: number;
+	cwd: string; storePath: string; physicalKey: string; storeIdentity: string; acpEndpoint: string;
+	paneId?: string; serverLocation?: string; serverSocket?: string;
+};
+export function metadataPath(value: unknown): string {
+	if (typeof value !== "string" || value.length > 4096 || !isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value)) return launchError("projectLaunchInvalid");
+	return value;
+}
+function time(value: unknown): number {
+	if (!Number.isSafeInteger(value) || Number(value) < 1) return launchError("projectLaunchInvalid");
+	return Number(value);
+}
+export function parseJournalEvent(value: unknown): LaunchJournalEvent {
+	const v = object(value);
+	keys(v, ["version", "eventId", "launchId", "requestId", "projectId", "checkoutId", "stage", "outcome", "at", "errorCode", "paths", "commandId", "inspectionRef"]);
+	if (v.version !== 1 || !STAGES.includes(v.stage as never) || !OUTCOMES.includes(v.outcome as never) || (v.errorCode !== undefined && !isProjectLaunchCode(v.errorCode))) return launchError("projectLaunchInvalid");
+	const paths: JournalPaths = {};
+	if (v.paths !== undefined) {
+		const p = object(v.paths); keys(p, PATHS);
+		for (const name of PATHS) if (p[name] !== undefined) paths[name] = metadataPath(p[name]);
+	}
+	return { version: 1, eventId: uuid(v.eventId), launchId: uuid(v.launchId),
+		...(v.requestId === undefined ? {} : { requestId: uuid(v.requestId) }),
+		...(v.projectId === undefined ? {} : { projectId: uuid(v.projectId) }),
+		...(v.checkoutId === undefined ? {} : { checkoutId: uuid(v.checkoutId) }),
+		...(v.commandId === undefined ? {} : { commandId: uuid(v.commandId) }),
+		...(v.inspectionRef === undefined ? {} : { inspectionRef: uuid(v.inspectionRef) }),
+		stage: v.stage as LaunchJournalEvent["stage"], outcome: v.outcome as LaunchJournalEvent["outcome"], at: time(v.at),
+		...(v.errorCode === undefined ? {} : { errorCode: v.errorCode as ProjectLaunchCode }),
+		...(v.paths === undefined ? {} : { paths }) };
+}
+function parseHost(value: unknown): HostObservation {
+	const v = object(value);
+	keys(v, ["version", "launchId", "mainId", "runtimeId", "hostPid", "observedAt", "cwd", "storePath", "physicalKey", "storeIdentity", "acpEndpoint", "paneId", "serverLocation", "serverSocket"]);
+	const source = parseSource({ mainId: v.mainId, runtimeId: v.runtimeId });
+	if (v.version !== 1 || !Number.isSafeInteger(v.hostPid) || Number(v.hostPid) < 1 || typeof v.physicalKey !== "string" || !/^[0-9a-f]{64}$/.test(v.physicalKey) || typeof v.storeIdentity !== "string" || !/^\d+:\d+:\d+(?:\.\d+)?$/.test(v.storeIdentity) || (v.paneId !== undefined && (typeof v.paneId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/.test(v.paneId)))) return launchError("projectLaunchInvalid");
+	return { version: 1, launchId: uuid(v.launchId), ...source, hostPid: Number(v.hostPid), observedAt: time(v.observedAt),
+		cwd: metadataPath(v.cwd), storePath: metadataPath(v.storePath), acpEndpoint: metadataPath(v.acpEndpoint), physicalKey: v.physicalKey, storeIdentity: v.storeIdentity,
+		...(v.paneId === undefined ? {} : { paneId: v.paneId as string }),
+		...(v.serverLocation === undefined ? {} : { serverLocation: metadataPath(v.serverLocation) }),
+		...(v.serverSocket === undefined ? {} : { serverSocket: metadataPath(v.serverSocket) }) };
+}
+/** The existing canonical registry only. Read mode never creates/migrates or opens conversation SQLite. */
+function registry(options: ProjectStoreOptions, write: boolean): DatabaseSync | undefined {
+	const root = options.registryDir ?? projectRegistryDirectory(), path = join(root, "registry.sqlite");
+	if (write) {
+		privateDirectory(root);
+		try { closeSync(openSync(path, "wx", 0o600)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+	} else {
+		const directory = lstatSync(root, { throwIfNoEntry: false });
+		if (!directory) return;
+		if (!directory.isDirectory() || directory.isSymbolicLink() || directory.uid !== process.getuid?.() || (directory.mode & 0o077) !== 0) return launchError("projectLaunchStateUnsafe");
+		if (!lstatSync(path, { throwIfNoEntry: false })) return;
+	}
+	protectedAncestors(root); privateFile(path);
+	if (["-wal", "-shm", "-journal"].some((suffix) => lstatSync(path + suffix, { throwIfNoEntry: false }))) return launchError("projectLaunchStateUnsafe");
+	const before = lstatSync(path);
+	if (before.size > 0) {
+		const header = Buffer.alloc(20), fd = openSync(path, "r");
+		try { if (readSync(fd, header) !== 20 || header.subarray(0, 16).toString() !== "SQLite format 3\0" || header[18] !== 1 || header[19] !== 1) return launchError("projectLaunchStateUnsafe"); }
+		finally { closeSync(fd); }
+	}
+	const db = new DatabaseSync(path, { readOnly: !write });
+	try {
+		const after = lstatSync(path);
+		if (before.dev !== after.dev || before.ino !== after.ino) return launchError("projectLaunchStateUnsafe");
+		db.exec("PRAGMA busy_timeout=0");
+		if (write) db.exec("CREATE TABLE IF NOT EXISTS launch_journal (eventId TEXT PRIMARY KEY, launchId TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS launch_hosts (runtimeId TEXT PRIMARY KEY, launchId TEXT NOT NULL, observedAt INTEGER NOT NULL, data TEXT NOT NULL)");
+		return db;
+	} catch (error) { db.close(); throw error; }
+}
+function append(table: "launch_journal" | "launch_hosts", idColumn: "eventId" | "runtimeId", atColumn: "at" | "observedAt", value: LaunchJournalEvent | HostObservation, options: ProjectStoreOptions): void {
+	const db = registry(options, true)!;
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const id = idColumn === "eventId" ? (value as LaunchJournalEvent).eventId : (value as HostObservation).runtimeId;
+		const previous = db.prepare(`SELECT data FROM ${table} WHERE ${idColumn}=?`).get(id) as { data: string } | undefined;
+		const data = canonical(value);
+		if (previous) { if (previous.data !== data) return launchError("projectLaunchConflict"); }
+		else db.prepare(`INSERT INTO ${table} (${idColumn},launchId,${atColumn},data) VALUES (?,?,?,?)`).run(id, value.launchId, atColumn === "at" ? (value as LaunchJournalEvent).at : (value as HostObservation).observedAt, data);
+		db.exec("COMMIT");
+	} finally { db.close(); }
+}
+export function recordLaunchJournal(raw: unknown, options: ProjectStoreOptions = {}): void {
+	append("launch_journal", "eventId", "at", parseJournalEvent(raw), options);
+}
+/** Internal host producer seam; never accepted through project journal's external event schema. */
+export function recordHostObservation(raw: HostObservation, options: ProjectStoreOptions = {}): void {
+	append("launch_hosts", "runtimeId", "observedAt", parseHost(raw), options);
+}
+export function readLaunchMetadata(options: ProjectStoreOptions = {}): { receipts: unknown[]; events: LaunchJournalEvent[]; hosts: HostObservation[] } {
+	const empty = { receipts: [], events: [], hosts: [] }, db = registry(options, false);
+	if (!db) return empty;
+	try {
+		db.exec("BEGIN");
+		const rows = (table: string) => {
+			if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) return [];
+			return (db.prepare(`SELECT data FROM ${table}`).all() as Array<{ data: string }>).map((row) => JSON.parse(row.data) as unknown);
+		};
+		return { receipts: rows("receipts"), events: rows("launch_journal").map(parseJournalEvent), hosts: rows("launch_hosts").map(parseHost) };
+	} finally { db.close(); }
+}
+/** Actual local execution only: no invented row for failures before this process exists. */
+export async function journalLaunchAttempt<T>(context: Omit<LaunchJournalEvent, "version" | "eventId" | "at" | "outcome" | "errorCode">, execute: () => Promise<T>, options: ProjectStoreOptions = {}): Promise<T> {
+	const record = (outcome: LaunchJournalEvent["outcome"], errorCode?: ProjectLaunchCode) => recordLaunchJournal({ ...context, version: 1, eventId: randomUUID(), at: Date.now(), outcome, ...(errorCode ? { errorCode } : {}) }, options);
+	record("started");
+	let result: T;
+	try { result = await execute(); }
+	catch (error) {
+		try { record("failed", errorResult(error).errorCode); } catch { /* Preserve original failure; producer still owns transport diagnostics. */ }
+		throw error;
+	}
+	try { record("succeeded"); } catch { process.stderr.write("Launch journal outcome could not be recorded.\n"); }
+	return result;
+}
