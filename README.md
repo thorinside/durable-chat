@@ -390,7 +390,7 @@ streamTimeoutMs: 600000     # cold local start
 retries: 1
 thinkingLevel: "off"
 maxTurns: 60
-jobMaxTurns: 120
+jobMaxTurns: 240
 autoContinue: true
 codemode: true                # scripts that call the conversation's tools
 # More than one provider can be configured; provider selects the active entry by name.
@@ -656,7 +656,9 @@ Set `autoContinue: false` in the config for passive notices (a write that main s
 without spending tokens immediately). The default is `true`. The setting is captured when a job is
 created, so changing it affects new jobs and their handoff successors.
 
-Turn limits are tool rounds per run: `maxTurns: 60` for main and `jobMaxTurns: 120` for jobs. Main’s
+Turn limits are tool rounds per run: `maxTurns` for main and `jobMaxTurns` for background tasks and
+context forks (defaults come from `src/config.ts`). Explicit file/environment overrides are preserved;
+the worker default increase does not migrate existing job conversations or their handoff templates. Main’s
 `task` tool also enforces a host-side anti-poll guard: the first `show` on a live job is allowed, but a
 second within 30 seconds returns a “do not poll” result and ends the run; a repeated `list` within 10
 seconds does the same. This protects a model that ignores the prompt.

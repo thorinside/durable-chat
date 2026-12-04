@@ -109,7 +109,7 @@ const BUILTIN = {
 	retries: 1,
 	thinkingLevel: "off" as ModelThinkingLevel,
 	maxTurns: 60,
-	jobMaxTurns: 120,
+	jobMaxTurns: 240,
 	autoContinue: true,
 	codemode: true,
 	contextPanel: true,
@@ -449,7 +449,7 @@ streamTimeoutMs: 600000
 retries: 1
 thinkingLevel: "off"
 maxTurns: 60
-jobMaxTurns: 120
+jobMaxTurns: ${BUILTIN.jobMaxTurns}
 autoContinue: true
 # QuickJS scripts that call the conversation's tools; only the script's output comes back.
 codemode: true
