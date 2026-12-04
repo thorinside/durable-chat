@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { acquireStoreLease } from "./project-launch-lock.ts";
 import { ProjectLaunchSource } from "./project-source.ts";
 import { assertManagedStoreAvailable } from "./project-state.ts";
@@ -161,6 +161,9 @@ export function acquireStoreLock(storePath: string): () => void {
 		throw error;
 	}
 	try {
+		// Path leases cannot serialize hard-link aliases of one inode. Ordinary owners never admit them.
+		const store = statSync(storePath, { throwIfNoEntry: false });
+		if (store && store.nlink !== 1) throw new Error("Unsafe store hard links; ordinary ownership requires one database path.");
 		if (lstatSync(lockPath, { throwIfNoEntry: false })) {
 			const pid = owner();
 			// An empty/invalid marker can be an old binary still creating its lease. Never steal it.

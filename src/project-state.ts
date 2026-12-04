@@ -12,8 +12,8 @@ import { JobWorkspaceDoc } from "./workspaces.ts";
 import { JobTags } from "./tags.ts";
 import { RebootArchive } from "./reboot.ts";
 import { acquireFileMutex, acquireStoreInspection, acquireStoreLease, ownsStoreLease, physicalStorePath, privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
-import { canonical, digest, intentDigest, launchError, parseCreator, parseTarget, requestDigest, uuid, type LaunchIntent, type LaunchReceipt, type LaunchTarget, type TargetInspection } from "./project-launch-protocol.ts";
-import { writeProjectSeed, type PortableContext } from "./project-seed.ts";
+import { canonical, digest, intentDigest, launchError, parseCreator, parseTarget, requestDigest, uuid, type LaunchIntent, type LaunchReceipt, type LaunchTarget, type TargetInspection, type LiveTargetEvidence, type SourceIdentity } from "./project-launch-protocol.ts";
+import { ProjectBinding, writeProjectSeed, type PortableContext } from "./project-seed.ts";
 
 export type ProjectStoreOptions = { registryDir?: string };
 type StoredReceipt = LaunchReceipt & { stagingPath?: string; storeIdentity?: string };
@@ -184,7 +184,8 @@ export function validateProjectDatabase(path: string, target: LaunchTarget, expe
 	}
 }
 
-export function inspectProjectTarget(raw: LaunchTarget, options: ProjectStoreOptions = {}): TargetInspection {
+/** Filesystem-only selection, shared by disk inspection and the loaded owner. Never opens SQLite/registry. */
+export function resolveProjectTarget(raw: LaunchTarget): TargetInspection {
 	const target = parseTarget(raw);
 	const cwd = realpathSync(target.cwd);
 	protectedAncestors(cwd);
@@ -217,7 +218,16 @@ export function inspectProjectTarget(raw: LaunchTarget, options: ProjectStoreOpt
 		if (!within(cwd, storePath)) return launchError("projectLaunchStateUnsafe");
 	}
 	if (configured && configured !== standard && lstatSync(standard, { throwIfNoEntry: false })) return launchError("projectLaunchStateAmbiguous");
+	if (!existing && ["-wal", "-shm"].some((suffix) => lstatSync(`${storePath}${suffix}`, { throwIfNoEntry: false }))) return launchError("projectLaunchStateUnsafe");
+	if (!existing && configured) return launchError("projectLaunchStateMissing");
 	const physicalKey = digest({ storePath });
+	return { version: 1, state: existing ? "existing" : "uninitialized", target, cwd, storePath, physicalKey, ...(existing ? { mainId: mainIdForStore(storePath) } : {}) };
+}
+
+export function inspectProjectTarget(raw: LaunchTarget, options: ProjectStoreOptions = {}): TargetInspection {
+	const selected = resolveProjectTarget(raw);
+	const { target, cwd, storePath, physicalKey } = selected;
+	const existing = selected.state === "existing";
 	const db = openRegistry(options);
 	try {
 		const known = db.prepare("SELECT identity,initialized FROM targets WHERE physicalKey=?").get(physicalKey) as { identity: string; initialized: number } | undefined;
@@ -228,7 +238,7 @@ export function inspectProjectTarget(raw: LaunchTarget, options: ProjectStoreOpt
 			return launchError("projectLaunchStateMissing");
 		}
 	} finally { db.close(); }
-	if (!existing && configured) return launchError("projectLaunchStateMissing");
+
 	for (const suffix of ["-wal", "-shm"]) {
 		const side = lstatSync(`${storePath}${suffix}`, { throwIfNoEntry: false });
 		if (side && !existing) return launchError("projectLaunchStateUnsafe");
@@ -359,4 +369,32 @@ export function markProjectHostReady(id: string, owner: { mainId: string; runtim
 		db.prepare("UPDATE receipts SET data=? WHERE launchId=?").run(JSON.stringify(updated), receipt.launchId);
 		return publicReceipt(updated);
 	} finally { db.close(); }
+}
+
+/** Capture immutable loaded binding once at owner setup; subsequent validation performs no SQL I/O. */
+export async function loadedProjectBinding(runtime: Pick<import("./harness.ts").AppRuntime, "harness" | "context">): Promise<LaunchTarget | undefined> {
+	return (await runtime.harness.snapshot(ProjectBinding, runtime.context))?.target;
+}
+export function validateOwnedProjectTarget(
+	runtime: Pick<import("./harness.ts").AppRuntime, "storePath" | "cwd" | "projectLaunch" | "acpError">,
+	loaded: SourceIdentity & { storeIdentity: string; binding?: LaunchTarget; registeredIdentity?: string },
+	target: LaunchTarget,
+): LiveTargetEvidence {
+	if (runtime.acpError || canonical(runtime.projectLaunch.hint()) !== canonical({ mainId: loaded.mainId, runtimeId: loaded.runtimeId }) || !ownsStoreLease(runtime.storePath)) return launchError("projectLaunchInterrupted");
+	const selected = resolveProjectTarget(target);
+	if (selected.state !== "existing") return launchError("projectLaunchStateMissing");
+	if (selected.cwd !== realpathSync(runtime.cwd) || selected.storePath !== physicalStorePath(runtime.storePath) || selected.mainId !== loaded.mainId || storeIdentity(selected.storePath) !== loaded.storeIdentity) return launchError("projectLaunchConflict");
+	if (loaded.binding && logicalIdentity(loaded.binding, realpathSync(loaded.binding.cwd)) !== logicalIdentity(target, selected.cwd)) return launchError("projectLaunchConflict");
+	if (loaded.registeredIdentity !== undefined && loaded.registeredIdentity !== logicalIdentity(target, selected.cwd)) return launchError("projectLaunchConflict");
+	return { ...selected, version: 2, state: "live", storeIdentity: loaded.storeIdentity, mainId: loaded.mainId, runtimeId: loaded.runtimeId, observedAt: Date.now(), readiness: "ready" };
+}
+
+/** Existing adoption ownership is immutable owner-setup metadata, not rediscovered by the RPC. */
+export function registeredProjectIdentity(path: string, options: ProjectStoreOptions = {}): string | undefined {
+	const registry = join(options.registryDir ?? projectRegistryDirectory(), "registry.sqlite");
+	if (!lstatSync(registry, { throwIfNoEntry: false })) return;
+	privateFile(registry);
+	const db = new DatabaseSync(registry, { readOnly: true });
+	try { return (db.prepare("SELECT identity FROM targets WHERE physicalKey=?").get(digest({ storePath: physicalStorePath(path) })) as { identity?: string } | undefined)?.identity; }
+	finally { db.close(); }
 }

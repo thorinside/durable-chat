@@ -21,8 +21,8 @@ import type {
 import { resolveConfig } from "./config.ts";
 import type { AppRuntime } from "./harness.ts";
 import { PACKAGE_VERSION } from "./version.ts";
-import { mainIdForStore } from "./project-state.ts";
-import { PROJECT_LAUNCH_VERSION, errorResult } from "./project-launch-protocol.ts";
+import { loadedProjectBinding, mainIdForStore, registeredProjectIdentity, storeIdentity, validateOwnedProjectTarget } from "./project-state.ts";
+import { PROJECT_LAUNCH_VERSION, PROJECT_TARGET_VALIDATION_VERSION, parseTargetValidationRequest, launchError, errorResult } from "./project-launch-protocol.ts";
 import { seedProjection } from "./project-seed-entry.ts";
 import {
 	AGENT_ACCESS_PROMPT_VERSION,
@@ -109,7 +109,7 @@ export function ownerAddress(store: string, directory?: string): string {
 	);
 }
 
-function assertOwnerSocket(address: string): void {
+export function assertOwnerSocket(address: string): void {
 	const stat = lstatSync(address);
 	if (
 		!stat.isSocket() ||
@@ -130,6 +130,7 @@ export type ListedMain = {
 	agentMessaging?: number;
 	agentAccessPrompt?: number;
 	projectLaunch?: { version: 1; runtimeId: string };
+	projectTargetValidation?: 1;
 };
 
 /** Ask one endpoint which Main it serves. A dead or silent endpoint has none. */
@@ -172,6 +173,7 @@ function probeMain(endpoint: string): Promise<ListedMain[]> {
 												...(typeof session._meta?.[SHARED_MAIN]?.model === "string"
 													? { model: session._meta[SHARED_MAIN].model }
 													: {}),
+												...(session._meta?.[SHARED_MAIN]?.projectTargetValidation === PROJECT_TARGET_VALIDATION_VERSION ? { projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION } : {}),
 												status: session._meta?.[SHARED_MAIN]?.status,
 												agentMessaging: session._meta?.[SHARED_MAIN]?.agentMessaging,
 												...(session._meta?.[SHARED_MAIN]?.projectLaunch?.version === 1 && typeof session._meta[SHARED_MAIN].projectLaunch.runtimeId === "string"
@@ -317,6 +319,7 @@ export async function serveMain(
 	const address = ownerAddress(runtime.storePath);
 	const sessionId = mainIdForStore(runtime.storePath);
 	const runtimeId = randomUUID();
+	const loadedTarget = { mainId: sessionId, runtimeId, storeIdentity: storeIdentity(runtime.storePath), binding: await loadedProjectBinding(runtime), registeredIdentity: registeredProjectIdentity(runtime.storePath) };
 	// The public runtime ID identifies the owner for cancellation, not for signing cursors.
 	const cursorSecret = randomBytes(32);
 	const agentAnchors = new Map<string, { minEntryId: number; skipRequestId?: string }>();
@@ -525,6 +528,7 @@ export async function serveMain(
 									agentMessaging: AGENT_MESSAGING_VERSION,
 									agentReadLatest: AGENT_READ_LATEST_VERSION,
 									projectLaunch: PROJECT_LAUNCH_VERSION,
+									projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION,
 									...(runtime.onAccessRequest ? { agentAccessPrompt: AGENT_ACCESS_PROMPT_VERSION } : {}),
 								},
 							},
@@ -556,6 +560,7 @@ export async function serveMain(
 													status,
 													agentMessaging: AGENT_MESSAGING_VERSION,
 													projectLaunch: { version: PROJECT_LAUNCH_VERSION, runtimeId },
+													projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION,
 													...(runtime.onAccessRequest ? { agentAccessPrompt: AGENT_ACCESS_PROMPT_VERSION } : {}),
 												},
 											},
@@ -569,6 +574,15 @@ export async function serveMain(
 						"Creation disabled: attach existing Main using session/list and session/load",
 					);
 				mainSessionCheck(params.sessionId, sessionId);
+				if (method === "session/project_target_validate") {
+					try {
+						if (!sharedMain) launchError("projectLaunchUnsupported");
+						const request = parseTargetValidationRequest(params);
+						if (request.expectedRuntimeId !== runtimeId) launchError("projectLaunchConflict");
+						reply(validateOwnedProjectTarget(runtime, loadedTarget, request.target));
+					} catch (error) { reply(errorResult(error)); }
+					return;
+				}
 				if (method === "session/project_launch") {
 					if (!sharedMain) throw new Error("Initialize shared Main before project launch");
 					try { reply(await runtime.projectLaunch.execute(params.intent, params.proof)); }

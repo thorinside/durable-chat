@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 
 export const PROJECT_LAUNCH_VERSION = 1;
+export const PROJECT_HELPER_VERSION = 2;
+export const PROJECT_TARGET_VALIDATION_VERSION = 1;
 export const PROJECT_LAUNCH_META = "io.github.thorinside.durable-chat/project-launch";
 export const PROJECT_LAUNCH_TOOL = "create_runner_main_launch";
 export const MAX_INTENT_AGE_MS = 120_000;
@@ -23,6 +25,12 @@ export type LaunchReceipt = {
 	checkpoint?: SourceCheckpoint; mainId?: string; runtimeId?: string;
 };
 export type TargetInspection = { version: 1; state: "uninitialized" | "existing"; target: LaunchTarget; cwd: string; storePath: string; physicalKey: string; mainId?: string };
+/** Observational owner facts, never a seed/adoption/host receipt or access grant. */
+export type LiveTargetEvidence = Omit<TargetInspection, "version" | "state" | "mainId"> & {
+	version: 2; state: "live"; storeIdentity: string; mainId: string; runtimeId: string; observedAt: number; readiness: "ready";
+};
+export type ProjectInspection = (Omit<TargetInspection, "version"> & { version: 2 }) | LiveTargetEvidence;
+export type TargetValidationRequest = { sessionId: string; version: 1; expectedRuntimeId: string; target: LaunchTarget };
 export type ProjectLaunchCode =
 	| "projectLaunchInvalid" | "projectLaunchUnsupported" | "projectLaunchSourceRequired" | "projectLaunchProofRejected"
 	| "projectLaunchExpired" | "projectLaunchConflict" | "projectLaunchStateMissing" | "projectLaunchStateAmbiguous"
@@ -130,4 +138,21 @@ export const requestDigest = (intent: LaunchIntent): string => digest({ selector
 export function errorResult(error: unknown) {
 	const code = error instanceof ProjectLaunchError ? error.code : "projectLaunchInterrupted";
 	return { success: false as const, errorCode: code, error: MESSAGES[code] };
+}
+
+export function parseTargetValidationRequest(value: unknown): TargetValidationRequest {
+	const v = object(value); keys(v, ["sessionId", "version", "expectedRuntimeId", "target"]);
+	if (v.version !== PROJECT_TARGET_VALIDATION_VERSION) return launchError("projectLaunchUnsupported");
+	return { version: 1, sessionId: parseSource({ mainId: v.sessionId, runtimeId: v.expectedRuntimeId }).mainId, expectedRuntimeId: uuid(v.expectedRuntimeId), target: parseTarget(v.target) };
+}
+/** Strict decoding at the trusted owner boundary; consumers must additionally reserve and bind these facts. */
+export function parseLiveTargetEvidence(value: unknown, now = Date.now()): LiveTargetEvidence {
+	const v = object(value); keys(v, ["version", "state", "target", "cwd", "storePath", "physicalKey", "storeIdentity", "mainId", "runtimeId", "observedAt", "readiness"]);
+	if (v.version !== PROJECT_HELPER_VERSION || v.state !== "live" || v.readiness !== "ready" || typeof v.physicalKey !== "string" || !HEX.test(v.physicalKey)) return launchError("projectLaunchInvalid");
+	const cwd = text(v.cwd, 4096), storePath = text(v.storePath, 4096), storeIdentity = text(v.storeIdentity);
+	if (!isAbsolute(cwd) || !isAbsolute(storePath) || !/^\d+:\d+:\d+(?:\.\d+)?$/.test(storeIdentity)) return launchError("projectLaunchInvalid");
+	const observedAt = positive(v.observedAt);
+	if (observedAt > now + 5_000 || observedAt < now - 5_000) return launchError("projectLaunchExpired");
+	const source = parseSource({ mainId: v.mainId, runtimeId: v.runtimeId });
+	return { version: 2, state: "live", target: parseTarget(v.target), cwd, storePath, physicalKey: v.physicalKey, storeIdentity, ...source, observedAt, readiness: "ready" };
 }
