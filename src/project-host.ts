@@ -1,3 +1,4 @@
+import { projectHostShutdown } from "./project-host-shutdown.ts";
 import { openRuntime } from "./harness.ts";
 import { resolveConfig } from "./config.ts";
 import { readMcpServers } from "./mcp.ts";
@@ -77,17 +78,18 @@ export async function hostProject(id: string): Promise<void> {
 	const reporter = reporting ? createHerdrReporter(reporting) : undefined;
 	const done = new AbortController();
 	let detachReporter: (() => void) | undefined;
-	let closing: Promise<void> | undefined;
-	const close = () => {
-		closing ??= (async () => {
-			detachReporter?.();
-			try { await runtime.close(); }
-			finally { try { await reporter?.close(); } finally { done.abort(); } }
-		})();
-		return closing;
-	};
-	const signal = () => { void close(); };
-	for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(name, signal);
+	const shutdown = projectHostShutdown({
+		stop: () => { done.abort(); },
+		close: async () => {
+			try { detachReporter?.(); } catch { /* Optional observer must not prevent runtime cleanup. */ }
+			try { await runtime.close(); } finally { await reporter?.close(); }
+		},
+		exit: (code) => process.exit(code),
+		report: (event) => process.stderr.write(`${JSON.stringify({ type: "projectHostLifecycle", launchId: id, pid: process.pid, ...event })}\n`),
+	});
+	const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+	const handlers = signals.map((name) => () => shutdown.request(name));
+	for (const [index, name] of signals.entries()) process.on(name, handlers[index]!);
 	try {
 		const owner = runtime.projectLaunch.hint();
 		if (runtime.acpError || !owner) return launchError("projectLaunchInterrupted");
@@ -97,8 +99,8 @@ export async function hostProject(id: string): Promise<void> {
 		// The signal handler closes/checkpoints the runtime, causing the graph to settle/close.
 		await followJobs(runtime, { follow: true, signal: done.signal });
 	} finally {
-		for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(name, signal);
-		await close();
+		for (const [index, name] of signals.entries()) process.removeListener(name, handlers[index]!);
+		await shutdown.finish();
 	}
 }
 export { loadProjectReceipt };
