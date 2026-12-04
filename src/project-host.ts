@@ -4,13 +4,50 @@ import { readMcpServers } from "./mcp.ts";
 import { followJobs } from "./watch.ts";
 import { loadProjectReceipt, markProjectHostReady, verifyProjectHostReceipt } from "./project-state.ts";
 import { launchError } from "./project-launch-protocol.ts";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { delimiter, dirname, isAbsolute } from "node:path";
+import { protectedAncestors } from "./project-launch-lock.ts";
+import { createHerdrReporter } from "./herdr.ts";
 
 const BASE = new Set(["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DCHAT_IPC_DIR", "LANG", "LC_ALL", "LC_CTYPE"]);
-const FORBIDDEN = /^(?:TMUX(?:_|$)|NODE_OPTIONS$|NODE_PATH$|DURABLE_|PI_MODEL_ID$|DCHAT_PROJECT_|SUBSTRATE_(?:EXECUTION|RUNNER|JOB|CLAIM|SOURCE|PROOF))/;
+const FORBIDDEN = /^(?:TMUX(?:_|$)|NODE_OPTIONS$|NODE_PATH$|HERDR_|DURABLE_|PI_MODEL_ID$|DCHAT_PROJECT_|SUBSTRATE_(?:EXECUTION|RUNNER|JOB|CLAIM|SOURCE|PROOF))/;
 /** A clean tmux client does not clean an existing server's pane environment. Enforce again in the host. */
 export function projectHostEnvironment(input: NodeJS.ProcessEnv, targetAuthVariables: readonly string[] = []): NodeJS.ProcessEnv {
 	const allowed = new Set([...BASE, ...targetAuthVariables.filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !FORBIDDEN.test(name))]);
 	return Object.fromEntries(Object.entries(input).filter(([name, value]) => value !== undefined && allowed.has(name) && !FORBIDDEN.test(name)));
+}
+/** Optional telemetry only: never restore this context into target config/MCP/provider discovery. */
+export function projectHerdrEnvironment(input: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
+	const names = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_BIN_PATH"];
+	if (names.every((name) => input[name] === undefined)) return;
+	try {
+		const pane = input.HERDR_PANE_ID, socket = input.HERDR_SOCKET_PATH, command = input.HERDR_BIN_PATH;
+		const absolute = (value: string | undefined): value is string => !!value && isAbsolute(value) && !/[\x00-\x1f\x7f]/.test(value);
+		if (input.HERDR_ENV !== "1" || !pane || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/.test(pane) || !absolute(socket)) throw new Error();
+		const info = lstatSync(socket);
+		if (!info.isSocket() || !process.getuid || info.uid !== process.getuid() || (info.mode & 0o022) !== 0) throw new Error();
+		protectedAncestors(dirname(socket));
+		if (command !== undefined) {
+			if (!absolute(command)) throw new Error();
+			const bin = statSync(command);
+			if (!bin.isFile() || (bin.uid !== 0 && bin.uid !== process.getuid()) || (bin.mode & 0o022) !== 0 || (bin.mode & 0o111) === 0) throw new Error();
+			protectedAncestors(dirname(realpathSync(command)));
+		}
+		const paths = (input.PATH ?? "/usr/bin:/bin").split(delimiter).filter((path) => {
+			try {
+				if (!absolute(path)) return false;
+				const directory = statSync(path);
+				if (!directory.isDirectory() || (directory.mode & 0o022) !== 0) return false;
+				protectedAncestors(path); return true;
+			} catch { return false; }
+		});
+		return { HERDR_ENV: "1", HERDR_PANE_ID: pane, HERDR_SOCKET_PATH: realpathSync(socket),
+			...(command === undefined ? {} : { HERDR_BIN_PATH: realpathSync(command) }), PATH: paths.length ? paths.join(delimiter) : "/usr/bin:/bin" };
+	} catch {
+		// Missing metadata is normal for manual callers; malformed metadata disables only optional reporting.
+		process.stderr.write("Herdr reporting disabled: invalid pane reporting metadata.\n");
+		return;
+	}
 }
 function configuredAuthVariables(storePath: string, cwd: string, base: NodeJS.ProcessEnv): string[] {
 	const config = resolveConfig({ cwd, store: storePath }, base);
@@ -28,6 +65,7 @@ function configuredAuthVariables(storePath: string, cwd: string, base: NodeJS.Pr
 export async function hostProject(id: string): Promise<void> {
 	const receipt = verifyProjectHostReceipt(id);
 	const original = { ...process.env };
+	const reporting = projectHerdrEnvironment(original);
 	const base = projectHostEnvironment(original);
 	// Discovery also has process.env fallbacks (notably DURABLE_MCP_CONFIG). Clean those before any config read.
 	for (const name of Object.keys(process.env)) if (!(name in base)) delete process.env[name];
@@ -36,14 +74,24 @@ export async function hostProject(id: string): Promise<void> {
 	Object.assign(process.env, environment);
 	process.chdir(receipt.cwd);
 	const runtime = await openRuntime({ storePath: receipt.storePath, cwd: receipt.cwd, announceOwner: true, redactErrors: true });
+	const reporter = reporting ? createHerdrReporter(reporting) : undefined;
 	const done = new AbortController();
+	let detachReporter: (() => void) | undefined;
 	let closing: Promise<void> | undefined;
-	const close = () => { closing ??= runtime.close(); done.abort(); return closing; };
+	const close = () => {
+		closing ??= (async () => {
+			detachReporter?.();
+			try { await runtime.close(); }
+			finally { try { await reporter?.close(); } finally { done.abort(); } }
+		})();
+		return closing;
+	};
 	const signal = () => { void close(); };
 	for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(name, signal);
 	try {
 		const owner = runtime.projectLaunch.hint();
 		if (runtime.acpError || !owner) return launchError("projectLaunchInterrupted");
+		detachReporter = await reporter?.watch(runtime);
 		markProjectHostReady(id, owner);
 		// This is the existing graph-follow owner path, with no input or prompt admission.
 		// The signal handler closes/checkpoints the runtime, causing the graph to settle/close.
