@@ -104,10 +104,10 @@ test("config unset removes a key and init refuses to clobber an existing file", 
 	const configPath = join(dir, "config.yaml");
 	initConfigFile(configPath);
 	assert.throws(() => initConfigFile(configPath), /already exists/);
-	assert.equal(resolveConfig({ configPath }, EMPTY_ENV).jobMaxTurns, 120);
+	assert.equal(resolveConfig({ configPath }, EMPTY_ENV).jobMaxTurns, 240);
 	unsetConfigValue(configPath, "jobMaxTurns");
 	assert.doesNotMatch(readFileSync(configPath, "utf8"), /jobMaxTurns/);
-	assert.equal(resolveConfig({ configPath }, EMPTY_ENV).jobMaxTurns, 120);
+	assert.equal(resolveConfig({ configPath }, EMPTY_ENV).jobMaxTurns, 240);
 });
 
 test("the openai-codex provider defaults to a Codex subscription model", () => {
