@@ -104,3 +104,25 @@ test("actual receipt-host entry records own PID and bounded failed setup, withou
 	const row = (await listProjectLaunches(options)).launches[0]!; assert.equal(row.stage, "ready"); assert.equal(row.outcome, "failed"); assert.equal(row.errorCode, "projectLaunchInterrupted");
 	assert.ok(!JSON.stringify(row).includes("invalid-provider"));
 });
+
+test("authoritative append order wins tied or backwards clocks without discarding history or changing paging", async (t) => {
+	const dir = realpathSync(mkdtempSync("/tmp/dll-order-")); t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const options = { registryDir: join(dir, "registry") }, launchId = randomUUID(), requestId = randomUUID();
+	const fixed = 1_800_000_000_000;
+	const clock = t.mock.method(Date, "now", () => fixed);
+	const { journalLaunchAttempt, readLaunchMetadata } = await import("../src/project-launch-journal.ts");
+	const { ProjectLaunchError } = await import("../src/project-launch-protocol.ts");
+	await assert.rejects(journalLaunchAttempt({ launchId, requestId, stage: "inspect" }, async () => { throw new ProjectLaunchError("projectLaunchStateUnsafe"); }, options), ProjectLaunchError);
+	const row = (await listProjectLaunches(options)).launches[0]!;
+	assert.equal(row.outcome, "failed"); assert.equal(row.errorCode, "projectLaunchStateUnsafe"); assert.equal(row.at, fixed);
+	const history = readLaunchMetadata(options).events;
+	assert.deepEqual(history.map((e) => [e.outcome, e.at]), [["started", fixed], ["failed", fixed]]);
+	clock.mock.restore();
+	recordLaunchJournal({ version: 1, eventId: randomUUID(), launchId, stage: "host", outcome: "unknown", at: fixed - 1 }, options);
+	assert.equal((await listProjectLaunches(options)).launches[0]!.outcome, "unknown", "clock rollback is not historical event order");
+	assert.equal(readLaunchMetadata(options).events.length, 3);
+	const other = randomUUID(); recordLaunchJournal({ version: 1, eventId: randomUUID(), launchId: other, stage: "inspect", outcome: "started", at: fixed }, options);
+	const first = await listProjectLaunches({ ...options, limit: 1 }), second = await listProjectLaunches({ ...options, limit: 1, offset: 1 });
+	assert.deepEqual([first.launches[0]!.launchId, second.launches[0]!.launchId], [launchId, other].sort());
+	assert.equal(first.hasMore, true); assert.equal(second.hasMore, false);
+});

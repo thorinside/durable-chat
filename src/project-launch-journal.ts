@@ -113,7 +113,9 @@ export function readLaunchMetadata(options: ProjectStoreOptions = {}): { receipt
 		db.exec("BEGIN");
 		const rows = (table: string) => {
 			if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) return [];
-			return (db.prepare(`SELECT data FROM ${table}`).all() as Array<{ data: string }>).map((row) => JSON.parse(row.data) as unknown);
+			// Immutable rows are appended under BEGIN IMMEDIATE: rowid order is the authoritative append order.
+			// Wall-clock timestamps may tie or move backwards and never define event/owner succession.
+			return (db.prepare(`SELECT data FROM ${table} ORDER BY rowid ASC`).all() as Array<{ data: string }>).map((row) => JSON.parse(row.data) as unknown);
 		};
 		return { receipts: rows("receipts"), events: rows("launch_journal").map(parseJournalEvent), hosts: rows("launch_hosts").map(parseHost) };
 	} finally { db.close(); }

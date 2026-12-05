@@ -64,9 +64,8 @@ export async function listProjectLaunches(options: ProjectStoreOptions & { limit
 	const page = ids.slice(offset, offset + limit);
 	const launches = await Promise.all(page.map(async (launchId) => {
 		const receipt = receipts.find((r) => r.launchId === launchId);
-		const event = metadata.events.filter((e) => e.launchId === launchId).sort((a, b) => b.at - a.at)[0];
-		const hosts = metadata.hosts.filter((h) => h.launchId === launchId).sort((a, b) => b.observedAt - a.observedAt);
-		const host: HostObservation | undefined = hosts[0];
+		const event = metadata.events.findLast((e) => e.launchId === launchId);
+		const host: HostObservation | undefined = metadata.hosts.findLast((h) => h.launchId === launchId);
 		const cwd = receipt?.cwd ?? host?.cwd, storePath = receipt?.storePath ?? host?.storePath;
 		const mainId = receipt?.mainId ?? host?.mainId, runtimeId = host?.runtimeId ?? receipt?.runtimeId;
 		const physicalKey = receipt?.physicalKey ?? host?.physicalKey, identity = host?.storeIdentity ?? receipt?.storeIdentity;
