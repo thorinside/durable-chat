@@ -10,6 +10,8 @@ export const JOURNAL_PROTOCOL = { version: 1, projectJournal: 1 } as const;
 const STAGES = ["protocol", "inspect", "prepare", "host", "reconcile", "observe"] as const;
 const OUTCOMES = ["started", "succeeded", "failed", "unknown"] as const;
 const PATHS = ["cwd", "storePath", "acpEndpoint", "serverLocation", "serverSocket"] as const;
+const JOURNAL_TABLE = "CREATE TABLE launch_journal (eventId TEXT PRIMARY KEY, launchId TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL)";
+const HOSTS_TABLE = "CREATE TABLE launch_hosts (runtimeId TEXT PRIMARY KEY, launchId TEXT NOT NULL, observedAt INTEGER NOT NULL, data TEXT NOT NULL)";
 export type JournalPaths = Partial<Record<typeof PATHS[number], string>>;
 export type LaunchJournalEvent = {
 	version: 1; eventId: string; launchId: string; requestId?: string; projectId?: string; checkoutId?: string; commandId?: string; inspectionRef?: string;
@@ -58,6 +60,29 @@ function parseHost(value: unknown): HostObservation {
 		...(v.serverLocation === undefined ? {} : { serverLocation: metadataPath(v.serverLocation) }),
 		...(v.serverSocket === undefined ? {} : { serverSocket: metadataPath(v.serverSocket) }) };
 }
+/** Distinguish the writer's legitimate journal-only schema from missing/corrupt ownership metadata.
+ * Read the caller's existing snapshot only; telemetry never supplies authoritative ownership facts.
+ */
+export function hasLaunchOwnershipMetadata(db: DatabaseSync): boolean {
+	const ownership = db.prepare("SELECT type FROM sqlite_schema WHERE name IN ('targets','receipts')").all() as Array<{ type: string }>;
+	if (ownership.length) {
+		if (ownership.length !== 2 || ownership.some((row) => row.type !== "table")) return launchError("projectLaunchStateUnsafe");
+		return true;
+	}
+	const schema = db.prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name").all() as Array<{ name: string; sql: string }>;
+	if (schema.length !== 2 || schema[0]!.name !== "launch_hosts" || schema[0]!.sql !== HOSTS_TABLE || schema[1]!.name !== "launch_journal" || schema[1]!.sql !== JOURNAL_TABLE) return launchError("projectLaunchStateUnsafe");
+	try {
+		for (const row of db.prepare("SELECT eventId,launchId,at,data FROM launch_journal").all() as Array<{ eventId: string; launchId: string; at: number; data: string }>) {
+			const event = parseJournalEvent(JSON.parse(row.data));
+			if (event.eventId !== row.eventId || event.launchId !== row.launchId || event.at !== row.at) return launchError("projectLaunchStateUnsafe");
+		}
+		for (const row of db.prepare("SELECT runtimeId,launchId,observedAt,data FROM launch_hosts").all() as Array<{ runtimeId: string; launchId: string; observedAt: number; data: string }>) {
+			const host = parseHost(JSON.parse(row.data));
+			if (host.runtimeId !== row.runtimeId || host.launchId !== row.launchId || host.observedAt !== row.observedAt) return launchError("projectLaunchStateUnsafe");
+		}
+	} catch { return launchError("projectLaunchStateUnsafe"); }
+	return false;
+}
 /** The existing canonical registry only. Read mode never creates/migrates or opens conversation SQLite. */
 function registry(options: ProjectStoreOptions, write: boolean): DatabaseSync | undefined {
 	const root = options.registryDir ?? projectRegistryDirectory(), path = join(root, "registry.sqlite");
@@ -83,7 +108,7 @@ function registry(options: ProjectStoreOptions, write: boolean): DatabaseSync | 
 		const after = lstatSync(path);
 		if (before.dev !== after.dev || before.ino !== after.ino) return launchError("projectLaunchStateUnsafe");
 		db.exec("PRAGMA busy_timeout=0");
-		if (write) db.exec("CREATE TABLE IF NOT EXISTS launch_journal (eventId TEXT PRIMARY KEY, launchId TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS launch_hosts (runtimeId TEXT PRIMARY KEY, launchId TEXT NOT NULL, observedAt INTEGER NOT NULL, data TEXT NOT NULL)");
+		if (write) db.exec([JOURNAL_TABLE, HOSTS_TABLE].map((statement) => statement.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")).join("; "));
 		return db;
 	} catch (error) { db.close(); throw error; }
 }

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { acquireFileMutex, acquireStoreLease, privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
 import { assertProjectTargetIdentity, projectRegistryDirectory, resolveProjectTarget, storeIdentity, validateProjectDatabase, validateProjectDatabaseBinding } from "./project-state.ts";
 import { canonical, digest, errorResult, launchError, parseTarget, uuid, type LaunchTarget } from "./project-launch-protocol.ts";
+import { hasLaunchOwnershipMetadata } from "./project-launch-journal.ts";
 
 export type RecoverySelector = { launchId: string } | { storePath: string; expectedIdentity?: string };
 type RecoveryOptions = { registryDir?: string; hostRoot?: string };
@@ -37,6 +38,10 @@ function registrySelection(selector: RecoverySelector, options: RecoveryOptions)
 	const db = new DatabaseSync(pathToFileURL(path).href + "?mode=ro", { readOnly: true, timeout: 0 });
 	try {
 		db.exec("BEGIN");
+		if (!hasLaunchOwnershipMetadata(db)) {
+			if (!chosen) return launchError("projectLaunchStateMissing");
+			return chosen;
+		}
 		if (!explicit) {
 			const row = db.prepare("SELECT data FROM receipts WHERE launchId=?").get(uuid(selector.launchId)) as { data: string } | undefined;
 			if (!row) return launchError("projectLaunchStateMissing");

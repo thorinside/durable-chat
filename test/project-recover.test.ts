@@ -2,6 +2,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -10,6 +11,7 @@ import { openExistingRecoveryDatabase, recoverProjectStore } from "../src/projec
 import { acquireFileMutex, acquireStoreLease } from "../src/project-launch-lock.ts";
 import { digest, type LaunchTarget } from "../src/project-launch-protocol.ts";
 import { inspectProjectTarget, storeIdentity, validateProjectDatabase } from "../src/project-state.ts";
+import { readLaunchMetadata, recordLaunchJournal } from "../src/project-launch-journal.ts";
 
 function fixture(t: TestContext) {
 	const dir = realpathSync(mkdtempSync("/tmp/dchat-recover-")), path = join(dir, "store.sqlite");
@@ -176,6 +178,54 @@ test("receipt selector pins existing identity, leaves historical ready immutable
 	assert.deepEqual(readFileSync(path), before);
 });
 
+
+function journalEvent(path: string) {
+	return { version: 1, eventId: randomUUID(), launchId: randomUUID(), requestId: randomUUID(), projectId: randomUUID(), stage: "inspect", outcome: "failed", at: Date.now(), errorCode: "projectLaunchInterrupted", paths: { storePath: path } };
+}
+function registrySchema(path: string) {
+	const db = new DatabaseSync(path, { readOnly: true });
+	try { return db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY name").all(); }
+	finally { db.close(); }
+}
+
+test("journal-only metadata permits explicit recovery without creating ownership tables or treating telemetry as a receipt", (t) => {
+	const f = fixture(t); f.close(); const expected = checksum(f.path), identity = storeIdentity(f.path), event = journalEvent(f.path);
+	recordLaunchJournal(event, f.options);
+	const registry = join(f.options.registryDir, "registry.sqlite"), before = readFileSync(registry), schema = registrySchema(registry);
+	assert.throws(() => recoverProjectStore({ launchId: event.launchId }, f.options), { code: "projectLaunchStateMissing" });
+	const result = recoverProjectStore({ storePath: f.path, expectedIdentity: identity }, f.options);
+	assert.equal(result.outcome, "checkpointed"); assert.equal(result.stateValidation, "unknown"); assert.equal(result.launchId, undefined);
+	assert.equal(checksum(f.path), expected); assert.equal(storeIdentity(f.path), identity);
+	assert.deepEqual(registrySchema(registry), schema); assert.deepEqual(readFileSync(registry), before);
+	assert.deepEqual(readLaunchMetadata(f.options).events, [event]);
+});
+
+test("actual CLI journal append then explicit recovery preserves data and journal-only table set", (t) => {
+	const f = fixture(t); f.close(); const expected = checksum(f.path), event = journalEvent(f.path);
+	const cli = new URL("../src/cli.ts", import.meta.url).pathname;
+	const env = { PATH: process.env.PATH, HOME: f.dir, XDG_CONFIG_HOME: join(f.dir, "config"), NODE_NO_WARNINGS: "1" };
+	const run = (args: string[], input?: unknown) => spawnSync(process.execPath, [cli, ...args], { cwd: f.dir, env, encoding: "utf8", input: input === undefined ? undefined : JSON.stringify(input), timeout: 10_000 });
+	const journal = run(["project", "journal"], event); assert.equal(journal.status, 0, journal.stderr);
+	const registry = join(f.dir, ".local/share/durable-chat/project-launch/registry.sqlite"), schema = registrySchema(registry), before = readFileSync(registry);
+	const missing = run(["project", "recover", "--launch-id", event.launchId]);
+	assert.equal(missing.status, 1, missing.stderr); assert.equal(JSON.parse(missing.stdout).errorCode, "projectLaunchStateMissing");
+	assert.ok(lstatSync(f.path + "-wal").size > 0, "committed history still needs SQLite WAL recovery after journal append");
+	const recovered = run(["project", "recover", "--store", f.path, "--expected-identity", storeIdentity(f.path)]);
+	assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
+	assert.equal(JSON.parse(recovered.stdout).outcome, "checkpointed"); assert.equal(JSON.parse(recovered.stdout).stateValidation, "unknown");
+	assert.equal(checksum(f.path), expected); assert.deepEqual(registrySchema(registry), schema); assert.deepEqual(readFileSync(registry), before);
+});
+
+test("partial ownership, unknown or malformed journal schemas and corrupt rows never count as absent ownership", (t) => {
+	for (const corrupt of ["CREATE TABLE targets(physicalKey TEXT)", "CREATE TABLE receipts(data TEXT)", "DROP TABLE launch_hosts", "CREATE TABLE unknown_metadata(value TEXT)", "ALTER TABLE launch_journal ADD COLUMN unknown TEXT", "UPDATE launch_journal SET data='{}'", "UPDATE launch_journal SET launchId='mismatched-index'", "DROP TABLE launch_journal; DROP TABLE launch_hosts"]) {
+		const f = fixture(t); f.close(); recordLaunchJournal(journalEvent(f.path), f.options);
+		const registry = join(f.options.registryDir, "registry.sqlite"), db = new DatabaseSync(registry); db.exec(corrupt); db.close();
+		const before = readFileSync(registry), storeBefore = readFileSync(f.path);
+		assert.throws(() => recoverProjectStore({ storePath: f.path }, f.options), { code: "projectLaunchStateUnsafe" }, corrupt);
+		assert.throws(() => recoverProjectStore({ launchId: randomUUID() }, f.options), { code: "projectLaunchStateUnsafe" }, corrupt);
+		assert.deepEqual(readFileSync(registry), before); assert.deepEqual(readFileSync(f.path), storeBefore);
+	}
+});
 
 // Minimal compatible rows expose authoritative identity/seed policy without a Harness or provider.
 function projectFixture(t: TestContext, alteredSeed?: { launchId?: string; intentHash?: string }) {
