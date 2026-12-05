@@ -252,10 +252,29 @@ unavailable, `dchat` still runs normally.
 
 The TUI and plain interactive chat also support Core's native terminal status
 contract (verified against [v0.1.23 status.rs](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/status.rs)).
-Main reports idle/working using fixed OSC 7501 frames on its terminal output:
+dchat reports idle/working using fixed OSC 7501 frames on its terminal output:
 `ESC ] 7501 ; state=idle:app=dchat ESC \` (or `state=working`). ACP prompts to
-that same Main count; background jobs do not. No transcript or dynamic label is
-included. This does not run `hc`, connect to its socket, or start a Core daemon.
+that same Main count. It is **working while Main OR any background job has
+executable agent work**. A Main reply does not switch to idle while a job
+continues; idle means none remain active. Legacy Herdr deliberately remains Main-only.
+
+Core uses one event-driven, atomic durable task-graph snapshot/subscription, not
+polling or job transcript reads. With pi-durable 1.5, native turns are
+`pi.generation` tasks (the live document calls this `run`), alongside `pi.tool`
+and `pi.compaction`. Runnable pending/running native work counts, including a
+tool awaiting a shell/MCP/model result. Durable waits count through runnable
+descendants or a continuation whose dependencies have just settled (no idle flash
+between tool completion and the next agent step). Sleeping retries/deferred polls,
+future timers/reminders, blocked or abort-marked tasks, terminal
+completed/failed/aborted jobs, and dormant
+report/handoff coordinators do not count. A job link or coordinator's
+ready/running status alone is not execution: it can precede native run admission
+or await a sleeping agent. Resumed native work counts again on its graph event.
+Delegated durable tool tasks count through these waits; detached OS processes
+after a tool returns do not. This is task activity, not arbitrary process monitoring.
+
+No transcript or dynamic label is included. This does not run `hc`, connect to
+its socket, or start a Core daemon.
 
 Reporting requires TTY stdin **and** stdout, a valid `HC_TERMINAL_ID` and an
 absolute `HC_TERMINAL_SOCKET` naming a same-user socket in protected directories.

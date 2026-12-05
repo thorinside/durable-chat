@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -30,7 +31,7 @@ test("the published archive installs built JavaScript and both binaries run dura
 		const result = JSON.parse(run(npm, ["pack", "--ignore-scripts", "--json", "--pack-destination", dir], root));
 		const pack = (Array.isArray(result) ? result : Object.values(result))[0];
 		const paths = pack.files.map((file) => file.path);
-		for (const required of ["dist/cli.js", "dist/harness.js", "dist/tui/main.js", "LICENSE", "LICENSES/pi-MIT.txt", "LICENSES/mcp-sdk-MIT.txt", "LICENSES/typebox-MIT.txt", "LICENSES/yaml-ISC.txt", "THIRD_PARTY_NOTICES.md", "README.md", "package.json"]) {
+		for (const required of ["dist/cli.js", "dist/harness.js", "dist/tui/main.js", "dist/agent-status.js", "dist/herdr-core.js", "LICENSE", "LICENSES/pi-MIT.txt", "LICENSES/mcp-sdk-MIT.txt", "LICENSES/typebox-MIT.txt", "LICENSES/yaml-ISC.txt", "THIRD_PARTY_NOTICES.md", "README.md", "package.json"]) {
 			assert.ok(paths.includes(required), `Missing package content: ${required}`);
 		}
 		for (const path of paths) {
@@ -53,6 +54,30 @@ test("the published archive installs built JavaScript and both binaries run dura
 			assert.equal(tool.parameters.properties.brief.maxLength, MAX_JOB_INPUT_CHARS);
 			if (tool.name === "task") assert.equal(tool.parameters.properties.message.maxLength, MAX_JOB_INPUT_CHARS);
 		}
+		// Installed Core adapter must aggregate native jobs, not the old Main-only observer.
+		// Fake TTY writes are captured in memory; never emit OSC to a real terminal.
+		const { createCoreReporter } = await import(pathToFileURL(join(installed, "dist/herdr-core.js")).href);
+		const socketPath = join(dir, "core.sock"), server = createServer(() => assert.fail("Core socket must not be contacted"));
+		chmodSync(dir, 0o700);
+		await new Promise((resolve) => server.listen(socketPath, resolve));
+		try {
+			const bytes = []; let observer, detaches = 0;
+			const node = (id) => ({ id, kind: "pi.generation", conversationId: id, background: false, abortRequested: false, conversations: [], state: { status: "running", phase: "request" } });
+			const reporter = createCoreReporter({ HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath },
+				{ isTTY: true }, { isTTY: true, write(data) { bytes.push(data); } });
+			assert.ok(reporter);
+			await reporter.watch({ root: { id: 1 }, context: {}, harness: {
+				async observeTaskGraph(next) { observer = next; return { value: { tasks: { 2: node(2) } }, detach() { detaches++; } }; },
+				observeConversation() { assert.fail("Core must not observe Main alone or read job transcripts"); },
+			} });
+			for (const tasks of [{ 1: node(1), 2: node(2) }, { 2: node(2) }, {}]) {
+				observer.advance({ kind: "value", value: { tasks }, ops: [], retired: false });
+				await new Promise(setImmediate);
+			}
+			await reporter.close();
+			assert.deepEqual(bytes, ["\u001b]7501;state=working:app=dchat\u001b\\", "\u001b]7501;state=idle:app=dchat\u001b\\"]);
+			assert.equal(detaches, 1);
+		} finally { await new Promise((resolve) => server.close(resolve)); }
 		assert.ok(!existsSync(join(installed, "src")));
 		assert.ok(!existsSync(join(installed, "node_modules", "typescript")));
 		assert.match(readFileSync(join(installed, "LICENSES", "pi-MIT.txt"), "utf8"), /Copyright \(c\) 2025 Mario Zechner/);

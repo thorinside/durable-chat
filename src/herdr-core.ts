@@ -70,7 +70,7 @@ export function createCoreReporter(env = process.env, input: Input = process.std
 			// Neither app=dchat nor HC metadata is an ownership/CAS token. Emit no clear:
 			// stop our observer; Core resets status on program exit / root-shell return.
 		},
-	});
+	}, "agents");
 }
 
 /** Interactive entry points only. Core PTY context wins over stale legacy pane metadata.
