@@ -57,7 +57,8 @@ for (const mode of ["success", "unavailable", "invalid"] as const) {
 			PATH: env.PATH, HOME: home, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME, DCHAT_IPC_DIR: ipc,
 		});
 		const fixture = new URL("./fixtures/project-host-herdr.ts", import.meta.url);
-		const child = spawn(process.execPath, [fixture.pathname, receipt.launchId], { cwd, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+		// Node 22 marks node:sqlite experimental; keep exact application/privacy stderr assertions below.
+		const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", fixture.pathname, receipt.launchId], { cwd, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
 		const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 		t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await closed; });
 		let errors = "", output = ""; child.stderr!.on("data", (v) => { errors += v; }); child.stdout!.on("data", (v) => { output += v; });
