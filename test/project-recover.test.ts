@@ -11,7 +11,10 @@ import { openExistingRecoveryDatabase, recoverProjectStore } from "../src/projec
 import { acquireFileMutex, acquireStoreLease } from "../src/project-launch-lock.ts";
 import { digest, type LaunchTarget } from "../src/project-launch-protocol.ts";
 import { inspectProjectTarget, storeIdentity, validateProjectDatabase } from "../src/project-state.ts";
-import { readLaunchMetadata, recordLaunchJournal } from "../src/project-launch-journal.ts";
+import { readLaunchMetadata, readLaunchReceiptTrace, recordLaunchJournal } from "../src/project-launch-journal.ts";
+import { describeLaunchJournal } from "../src/project-journal-append.ts";
+import { JOURNAL_TABLE_SQL } from "../src/project-journal-schema.ts";
+import { listProjectLaunches } from "../src/project-launch-list.ts";
 
 function fixture(t: TestContext) {
 	const dir = realpathSync(mkdtempSync("/tmp/dchat-recover-")), path = join(dir, "store.sqlite");
@@ -145,10 +148,11 @@ test("known receipt/initialized records are immutable and mismatched known ident
 	const target = { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd: f.dir, routeRevision: "fixture" };
 	const receipt = { version: 1, target, launchId: randomUUID(), requestId: randomUUID(), physicalKey: digest({ storePath: f.path }),
 		storePath: f.path, storeIdentity: storeIdentity(f.path), stage: "ready", stateMode: "reused" };
-	db.exec("CREATE TABLE receipts(data TEXT); CREATE TABLE targets(physicalKey TEXT, identity TEXT, initialized INTEGER); CREATE TABLE attempt_history(status TEXT)");
-	db.prepare("INSERT INTO receipts VALUES(?)").run(JSON.stringify(receipt));
+	db.exec(JOURNAL_TABLE_SQL.receipts + ";" + JOURNAL_TABLE_SQL.targets);
+	db.prepare("INSERT INTO receipts VALUES(?,?,?,?)").run(receipt.launchId, randomUUID(), "b".repeat(64), JSON.stringify(receipt));
 	db.prepare("INSERT INTO targets VALUES(?, ?, 1)").run(receipt.physicalKey, digest({ workspaceId: target.workspaceId, projectId: target.projectId, checkoutId: target.checkoutId, cwd: f.dir }));
-	db.exec("INSERT INTO attempt_history VALUES('failed'),('unknown')"); db.close();
+	db.close();
+	for (const outcome of ["failed", "unknown"]) recordLaunchJournal({ ...journalEvent(f.path), launchId: receipt.launchId, outcome }, f.options);
 	const before = readFileSync(path);
 	recoverProjectStore({ storePath: f.path }, f.options);
 	assert.deepEqual(readFileSync(path), before);
@@ -171,7 +175,7 @@ test("receipt selector pins existing identity, leaves historical ready immutable
 	const target = { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd: f.dir, routeRevision: "fixture" };
 	const receipt = { version: 1, launchId, requestId: randomUUID(), target, physicalKey: digest({ storePath: f.path }), storePath: f.path,
 		storeIdentity: storeIdentity(f.path), stage: "ready", stateMode: "reused", intentHash: "private-not-output", checkpoint: { conversationId: 1, entryId: 2 } };
-	db.exec("CREATE TABLE targets(physicalKey TEXT,identity TEXT,initialized INTEGER); CREATE TABLE receipts(launchId TEXT, data TEXT)"); db.prepare("INSERT INTO receipts VALUES(?,?)").run(launchId, JSON.stringify(receipt)); db.close();
+	db.exec(JOURNAL_TABLE_SQL.targets + ";" + JOURNAL_TABLE_SQL.receipts); db.prepare("INSERT INTO receipts VALUES(?,?,?,?)").run(launchId, randomUUID(), "b".repeat(64), JSON.stringify(receipt)); db.close();
 	const before = readFileSync(path), result = recoverProjectStore({ launchId }, f.options);
 	assert.equal(result.outcome, "checkpointed"); assert.equal(result.stateValidation, "blocked"); assert.equal(result.validationErrorCode, "projectLaunchStateIncompatible");
 	assert.equal(result.launchId, launchId); assert.equal(JSON.stringify(result).includes("private-not-output"), false);
@@ -188,16 +192,24 @@ function registrySchema(path: string) {
 	finally { db.close(); }
 }
 
-test("journal-only metadata permits explicit recovery without creating ownership tables or treating telemetry as a receipt", (t) => {
+for (const kind of ["legacy", "marked"] as const) test(`${kind} journal-only metadata permits explicit recovery/listing without ownership tables or receipt inference`, async (t) => {
 	const f = fixture(t); f.close(); const expected = checksum(f.path), identity = storeIdentity(f.path), event = journalEvent(f.path);
 	recordLaunchJournal(event, f.options);
+	if (kind === "legacy") {
+		const db = new DatabaseSync(join(f.options.registryDir, "registry.sqlite"));
+		db.exec("DROP TABLE launch_journal_kind"); db.close(); // Exact pre-marker writer format.
+	}
 	const registry = join(f.options.registryDir, "registry.sqlite"), before = readFileSync(registry), schema = registrySchema(registry);
 	assert.throws(() => recoverProjectStore({ launchId: event.launchId }, f.options), { code: "projectLaunchStateMissing" });
 	const result = recoverProjectStore({ storePath: f.path, expectedIdentity: identity }, f.options);
 	assert.equal(result.outcome, "checkpointed"); assert.equal(result.stateValidation, "unknown"); assert.equal(result.launchId, undefined);
 	assert.equal(checksum(f.path), expected); assert.equal(storeIdentity(f.path), identity);
-	assert.deepEqual(registrySchema(registry), schema); assert.deepEqual(readFileSync(registry), before);
+	assert.deepEqual(schema.filter((row) => row.type === "table").map((row) => row.name), kind === "legacy" ? ["launch_hosts", "launch_journal"] : ["launch_hosts", "launch_journal", "launch_journal_kind"]);
 	assert.deepEqual(readLaunchMetadata(f.options).events, [event]);
+	assert.deepEqual(readLaunchReceiptTrace(event.launchId, f.options), {});
+	const listed = await listProjectLaunches(f.options);
+	assert.equal(listed.launches[0]!.outcome, "failed"); assert.equal(listed.launches[0]!.liveness.state, "unknown");
+	assert.deepEqual(registrySchema(registry), schema); assert.deepEqual(readFileSync(registry), before);
 });
 
 test("actual CLI journal append then explicit recovery preserves data and journal-only table set", (t) => {
@@ -216,13 +228,16 @@ test("actual CLI journal append then explicit recovery preserves data and journa
 	assert.equal(checksum(f.path), expected); assert.deepEqual(registrySchema(registry), schema); assert.deepEqual(readFileSync(registry), before);
 });
 
-test("partial ownership, unknown or malformed journal schemas and corrupt rows never count as absent ownership", (t) => {
-	for (const corrupt of ["CREATE TABLE targets(physicalKey TEXT)", "CREATE TABLE receipts(data TEXT)", "DROP TABLE launch_hosts", "CREATE TABLE unknown_metadata(value TEXT)", "ALTER TABLE launch_journal ADD COLUMN unknown TEXT", "UPDATE launch_journal SET data='{}'", "UPDATE launch_journal SET launchId='mismatched-index'", "DROP TABLE launch_journal; DROP TABLE launch_hosts"]) {
+test("partial ownership, unknown or malformed journal schemas and corrupt rows never count as absent ownership", async (t) => {
+	for (const corrupt of ["CREATE TABLE targets(physicalKey TEXT)", "CREATE TABLE receipts(data TEXT)", "DROP TABLE launch_hosts", "CREATE TABLE unknown_metadata(value TEXT)", "ALTER TABLE launch_journal ADD COLUMN unknown TEXT", "UPDATE launch_journal SET data='{}'", "UPDATE launch_journal SET launchId='mismatched-index'", "DROP TABLE launch_journal; DROP TABLE launch_hosts", "DELETE FROM launch_journal_kind", "UPDATE launch_journal_kind SET schemaId='durable-chat.launch-journal.append.v2'", "UPDATE launch_journal_kind SET registryId='not-a-uuid'", "ALTER TABLE launch_journal_kind ADD COLUMN unknown TEXT", "PRAGMA ignore_check_constraints=ON; UPDATE launch_journal_kind SET singleton=2"]) {
 		const f = fixture(t); f.close(); recordLaunchJournal(journalEvent(f.path), f.options);
 		const registry = join(f.options.registryDir, "registry.sqlite"), db = new DatabaseSync(registry); db.exec(corrupt); db.close();
 		const before = readFileSync(registry), storeBefore = readFileSync(f.path);
 		assert.throws(() => recoverProjectStore({ storePath: f.path }, f.options), { code: "projectLaunchStateUnsafe" }, corrupt);
 		assert.throws(() => recoverProjectStore({ launchId: randomUUID() }, f.options), { code: "projectLaunchStateUnsafe" }, corrupt);
+		assert.throws(() => readLaunchMetadata(f.options), { code: "projectLaunchStateUnsafe" }, corrupt);
+		assert.throws(() => readLaunchReceiptTrace(randomUUID(), f.options), { code: "projectLaunchStateUnsafe" }, corrupt);
+		await assert.rejects(listProjectLaunches(f.options), { code: "projectLaunchStateUnsafe" }, corrupt);
 		assert.deepEqual(readFileSync(registry), before); assert.deepEqual(readFileSync(f.path), storeBefore);
 	}
 });
@@ -249,7 +264,8 @@ function projectFixture(t: TestContext, alteredSeed?: { launchId?: string; inten
 }
 
 test("initialized registry logical conflict blocks recovery just as authoritative inspection, including explicit expected-identity selection", (t) => {
-	const f = projectFixture(t), registry = new DatabaseSync(f.registry);
+	const f = projectFixture(t); describeLaunchJournal(f.options);
+	const registry = new DatabaseSync(f.registry);
 	registry.prepare("UPDATE targets SET identity=? WHERE physicalKey=?").run("conflicting-logical-identity", f.seed.physicalKey); registry.close();
 	const before = readFileSync(f.path), beforeRegistry = readFileSync(f.registry);
 	assert.throws(() => inspectProjectTarget(f.target, f.options), { code: "projectLaunchConflict" });
@@ -280,4 +296,14 @@ test("reused receipt with missing original external seed proof stays unknown, no
 	const registry = new DatabaseSync(f.registry); registry.prepare("UPDATE receipts SET launchId=?,data=?").run(reused.launchId, JSON.stringify(reused)); registry.close();
 	const result = recoverProjectStore({ launchId: reused.launchId }, f.options);
 	assert.equal(result.outcome, "checkpointed"); assert.equal(result.stateValidation, "unknown");
+});
+
+test("ownership tables cannot bypass a malformed journal-kind marker", (t) => {
+	const f = projectFixture(t); describeLaunchJournal(f.options);
+	const db = new DatabaseSync(f.registry); db.exec("DELETE FROM launch_journal_kind"); db.close();
+	const before = readFileSync(f.registry), storeBefore = readFileSync(f.path);
+	assert.throws(() => recoverProjectStore({ launchId: f.seed.launchId }, f.options), { code: "projectLaunchStateUnsafe" });
+	assert.throws(() => recoverProjectStore({ storePath: f.path, expectedIdentity: f.seed.storeIdentity }, f.options), { code: "projectLaunchStateUnsafe" });
+	assert.throws(() => readLaunchMetadata(f.options), { code: "projectLaunchStateUnsafe" });
+	assert.deepEqual(readFileSync(f.registry), before); assert.deepEqual(readFileSync(f.path), storeBefore);
 });

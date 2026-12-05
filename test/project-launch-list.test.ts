@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { JOURNAL_TABLE_SQL } from "../src/project-journal-schema.ts";
 import { listProjectLaunches } from "../src/project-launch-list.ts";
 import { recordHostObservation, recordLaunchJournal } from "../src/project-launch-journal.ts";
 import { prepareProjectTarget, markProjectHostReady, storeIdentity } from "../src/project-state.ts";
@@ -163,7 +164,7 @@ test("absent legacy identity stays unknown but present malformed identities are 
 		target: { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd: dir, routeRevision: "one" }, cwd: dir, storePath, physicalKey: digest({ storePath }), stateMode: "reused", stage: "prepared" };
 	const db = new DatabaseSync(registry);
 	try {
-		db.exec("CREATE TABLE receipts (launchId TEXT PRIMARY KEY,requestKey TEXT NOT NULL UNIQUE,requestHash TEXT NOT NULL,data TEXT NOT NULL)");
+		db.exec(JOURNAL_TABLE_SQL.receipts + ";" + JOURNAL_TABLE_SQL.targets);
 		db.prepare("INSERT INTO receipts VALUES (?,?,?,?)").run(launchId, "fixture-key", receipt.requestHash, JSON.stringify(receipt));
 		assert.equal((await listProjectLaunches(options)).launches[0]!.liveness.state, "unknown");
 		db.prepare("UPDATE receipts SET data=?").run(JSON.stringify({ ...receipt, storeIdentity: "1:2:3.4" }));
