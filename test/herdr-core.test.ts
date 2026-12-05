@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { coreTerminalEnvironment, createCoreReporter, createTerminalStatusReporter } from "../src/herdr-core.ts";
 import { projectHostEnvironment } from "../src/project-host.ts";
-import { flush, mainFixture, view } from "./fixtures/main-status.ts";
+import { flush, mainFixture } from "./fixtures/main-status.ts";
+import { agentFixture, agentView as view } from "./fixtures/agent-status.ts";
 
 async function fixture(t: TestContext) {
 	const dir = realpathSync(mkdtempSync("/tmp/dhc-")), socketDir = join(dir, "public"), socket = join(socketDir, "core.sock");
@@ -34,13 +35,14 @@ async function fixture(t: TestContext) {
 	return { dir, socketDir, socket, env };
 }
 
-test("Core emits EXACT whole frames for Main only, ignores job activity, and never clears foreign records", async (t) => {
+test("Core emits EXACT whole aggregate frames for Main OR jobs, and never clears foreign records", async (t) => {
 	const { env } = await fixture(t), bytes: string[] = [];
 	const reporter = createCoreReporter(env, { isTTY: true }, { isTTY: true, write(data) { bytes.push(data); } })!;
 	assert.ok(reporter);
-	const main = mainFixture(); const detach = await reporter.watch(main.runtime); await flush();
+	const main = agentFixture(); const detach = await reporter.watch(main.runtime); await flush();
 	main.emit(view(false, true)); await flush();
 	main.emit(view(true)); await flush(); main.emit(view(true, true)); await flush();
+	main.emit(view(false, true)); await flush(); // Main reply must not clear the running job.
 	main.emit(view()); await flush(); detach?.();
 	await reporter.close(); await reporter.close(); main.emit(view(true)); await flush();
 	assert.deepEqual(bytes, ["\x1b]7501;state=idle:app=dchat\x1b\\", "\x1b]7501;state=working:app=dchat\x1b\\", "\x1b]7501;state=idle:app=dchat\x1b\\"]);
@@ -123,7 +125,7 @@ test("umask-0002 Core PTY wins over both envs, ignores CLI endpoint selectors, a
 	const both = { ...env, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_SOCKET_PATH: socket, HERDR_BIN_PATH: binary,
 		HC_SOCKET: "/foreign-cli-selector.sock", HC_SESSION: "unrelated", TERM_PROGRAM: "not-a-selection-signal", PRIVATE_TEXT: "never-emit" };
 	const reporter = createTerminalStatusReporter(both, { isTTY: true }, { isTTY: true, write(data) { bytes.push(data); } })!;
-	await reporter.watch(mainFixture().runtime); await flush(); await reporter.close();
+	await reporter.watch(agentFixture().runtime); await flush(); await reporter.close();
 	assert.deepEqual(bytes, ["\x1b]7501;state=idle:app=dchat\x1b\\"]); assert.equal(existsSync(log), false);
 	const fallback = createTerminalStatusReporter({ ...both, HC_TERMINAL_ID: "invalid" }, { isTTY: true }, { isTTY: true, write() { assert.fail("legacy must not emit OSC"); } })!;
 	await fallback.watch(mainFixture().runtime); await fallback.close(); assert.equal(existsSync(log), true);
@@ -145,5 +147,5 @@ test("Core output failure is optional and never triggers cleanup writes", async 
 	const { env } = await fixture(t);
 	let writes = 0;
 	const reporter = createCoreReporter(env, { isTTY: true }, { isTTY: true, write() { writes++; throw new Error("closed PTY"); } })!;
-	await reporter.watch(mainFixture().runtime); await flush(); await reporter.close(); assert.equal(writes, 1);
+	await reporter.watch(agentFixture().runtime); await flush(); await reporter.close(); assert.equal(writes, 1);
 });

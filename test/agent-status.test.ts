@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { agentGraphState } from "../src/agent-status.ts";
+import { createMainStatusReporter, type MainState } from "../src/main-status.ts";
+import { agentFixture, agentView, graph, node } from "./fixtures/agent-status.ts";
+import { flush } from "./fixtures/main-status.ts";
+
+test("Core policy counts executable agent work, not job links, sleeping reminders or dormant coordinators", () => {
+	for (const phase of ["run", "report", "handoffMain", "handoffJob", "handoffJobNotify"]) {
+		for (const status of ["pending", "running", "waiting", "sleeping", "completing"]) {
+			assert.equal(agentGraphState(graph(node(1, "durable-chat.job", status, phase))), "idle", phase + status);
+		}
+	}
+	assert.equal(agentGraphState(graph(node(1, "durable-chat.reminder", "sleeping", "deliver"))), "idle");
+	assert.equal(agentGraphState(graph(node(1, "durable-chat.reminder", "pending", "sleep"))), "idle");
+	for (const kind of ["pi.generation", "pi.tool", "pi.compaction"]) {
+		for (const status of ["pending", "running"]) assert.equal(agentGraphState(graph(node(1, kind, status))), "working");
+		for (const status of ["sleeping", "completing", "terminal"]) assert.equal(agentGraphState(graph(node(1, kind, status))), "idle");
+		assert.equal(agentGraphState(graph(node(1, kind, "running", "request", { blocked: "missing_task" }))), "idle");
+		assert.equal(agentGraphState(graph(node(1, kind, "running", "request", { abortRequested: true }))), "idle");
+	}
+	// A waiting agent is not itself executing. Its runnable tool/compaction/delegated child is.
+	const waiting = node(1, "pi.generation", "waiting", "tools", { state: { status: "waiting", phase: "tools", on: [2], policy: "allSettled" } });
+	assert.equal(agentGraphState(graph(waiting, node(2, "test.delegated", "running"))), "working");
+	assert.equal(agentGraphState(graph(waiting, node(2, "test.delegated", "sleeping"))), "idle");
+	assert.equal(agentGraphState(graph(waiting)), "working", "settled dependencies mean the agent continuation is ready");
+	// Defensive cycle handling, without recursion or deep transcript reads.
+	const cycle = node(2, "test.delegated", "waiting", "wait", { state: { status: "waiting", phase: "wait", on: [1], policy: "allSettled" } });
+	assert.equal(agentGraphState(graph(waiting, cycle)), "idle");
+});
+
+test("one graph observer aggregates Main plus multiple jobs without idle on Main's reply or a job transition", async () => {
+	const sent: MainState[] = [];
+	const reporter = createMainStatusReporter({ async send(state) { sent.push(state); return true; }, async release() {} }, "agents");
+	const source = agentFixture(agentView(false, true));
+	const detach = await reporter.watch(source.runtime); await flush();
+	assert.deepEqual(sent, ["working"], "initial snapshot must not first report idle");
+	source.emit(graph(node(1), node(2), node(3))); await flush();
+	source.emit(graph(node(2), node(3))); await flush(); // Main finished
+	source.emit(graph(node(3))); await flush(); // first job terminal (completed, failed or aborted)
+	assert.deepEqual(sent, ["working"]);
+	source.emit(graph()); await flush();
+	source.emit(graph(node(4, "durable-chat.job", "running", "run"))); await flush(); // link before native run
+	assert.deepEqual(sent, ["working", "idle"]);
+	source.emit(graph(node(4, "durable-chat.job", "running", "run"), node(5))); await flush();
+	source.emit(graph(node(4, "durable-chat.job", "running", "report"))); await flush();
+	assert.deepEqual(sent, ["working", "idle", "working", "idle"]);
+	detach?.(); await reporter.close();
+	assert.equal(source.subscriptions(), 1); assert.equal(source.detaches(), 1);
+});
+
+test("Core graph reports serialize/coalesce; replacement ignores stale advances, fallback snapshots and detach", async () => {
+	const sent: MainState[] = [], completions: ((ok: boolean) => void)[] = [];
+	let releases = 0;
+	const reporter = createMainStatusReporter({
+		send: (state) => { sent.push(state); return new Promise((resolve) => completions.push(resolve)); },
+		async release() { releases++; throw new Error("optional release failed"); },
+	}, "agents");
+	const old = agentFixture(graph(), { advance: agentView(false, true) });
+	const detachOld = await reporter.watch(old.runtime);
+	assert.deepEqual(sent, ["working"], "advance wins over an older idle snapshot");
+	for (let i = 0; i < 20; i++) old.emit(graph(node(2), node(3)));
+	old.emit(graph()); old.emit(agentView(true, true));
+	const next = agentFixture(agentView(false, true));
+	const detachNext = await reporter.watch(next.runtime);
+	detachOld?.(); old.emit(graph());
+	completions.shift()!(true); await flush();
+	assert.deepEqual(sent, ["working"]); assert.equal(old.detaches(), 1);
+	next.emit(graph()); assert.deepEqual(sent, ["working", "idle"]);
+	const closing = reporter.close();
+	next.emit(agentView(true, true)); detachNext?.();
+	completions.shift()!(true); await closing; await reporter.close();
+	assert.deepEqual(sent, ["working", "idle"]); assert.equal(releases, 1); assert.equal(next.detaches(), 1);
+});
+
+test("Core close during graph attachment and observer/send failures remain optional", async () => {
+	const ready = Promise.withResolvers<void>();
+	let sends = 0, releases = 0;
+	const reporter = createMainStatusReporter({ async send() { sends++; return true; }, async release() { releases++; } }, "agents");
+	const source = agentFixture(agentView(false, true), { wait: ready.promise });
+	const watching = reporter.watch(source.runtime); await reporter.close(); ready.resolve(); await watching;
+	assert.equal(source.detaches(), 1); assert.equal(sends, 0); assert.equal(releases, 0);
+	const failed = createMainStatusReporter({ async send() { throw new Error("closed output"); }, async release() { releases++; } }, "agents");
+	assert.equal(await failed.watch(agentFixture(graph(), { fail: true }).runtime), undefined);
+	const retry = agentFixture(agentView(false, true));
+	await failed.watch(retry.runtime); await flush(); retry.emit(agentView(false, true)); await flush();
+	await failed.close(); assert.equal(releases, 1);
+});
