@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { HerdrObservation, reportArgs, releaseArgs, type HerdrFixtureEvent } from "./fixtures/herdr-observation.ts";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { prepareProjectTarget, loadProjectReceipt } from "../src/project-state.ts";
 import { projectHerdrEnvironment, projectHostEnvironment } from "../src/project-host.ts";
@@ -18,7 +18,20 @@ for (const mode of ["success", "unavailable", "invalid"] as const) {
 		for (const path of [home, cwd, ipc, join(cwd, ".durable-chat")]) mkdirSync(path, { recursive: true, mode: 0o700 });
 		const server = createServer(), socket = join(dir, "sock ' literal"), bin = join(dir, "herdr ' literal.mjs"), log = join(dir, "events");
 		await new Promise<void>((resolve) => server.listen(socket, resolve)); chmodSync(socket, 0o600);
-		t.after(async () => { await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); });
+		const expected = mode === "success" ? [reportArgs("idle"), reportArgs("working"), reportArgs("idle"), releaseArgs] : mode === "unavailable" ? [reportArgs("idle"), releaseArgs] : [];
+		const observation = new HerdrObservation(expected, mode === "unavailable" ? 1 : 0, t.signal);
+		let passed = false, stop = async () => {};
+		t.after(async () => {
+			if (!passed) {
+				// Test-runner diagnostics survive disposable-file cleanup. Never retain raw env or output.
+				let fakeInvocations: unknown;
+				try { const rows = readFileSync(log, "utf8").slice(0, 16_384).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)); fakeInvocations = { count: rows.length, args: rows.slice(0, 8).map((row) => row.args) }; }
+				catch { fakeInvocations = "unavailable or outside diagnostic bound"; }
+				t.diagnostic(`Herdr fixture evidence before cleanup: ${JSON.stringify({ observation: JSON.parse(observation.describe()), fakeInvocations })}`);
+			}
+			await stop();
+			await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true });
+		});
 		writeFileSync(log, "");
 		writeFileSync(bin, `#!${process.execPath}\nimport fs from 'node:fs';fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:process.argv.slice(2),env:process.env})+'\\n');process.stderr.write(${JSON.stringify(mode === 'unavailable' ? 'private fake CLI failure' : '')});process.exit(${mode === "unavailable" ? 1 : 0});\n`, { mode: 0o700 });
 		const executable = bin;
@@ -60,25 +73,34 @@ for (const mode of ["success", "unavailable", "invalid"] as const) {
 		// Node 22 marks node:sqlite experimental; keep exact application/privacy stderr assertions below.
 		const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", fixture.pathname, receipt.launchId], { cwd, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
 		const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-		t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await closed; });
-		let errors = "", output = ""; child.stderr!.on("data", (v) => { errors += v; }); child.stdout!.on("data", (v) => { output += v; });
+		stop = async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await closed; };
+		let errors = "", output = "", stopping = false, ready = false;
+		child.on("message", (event: HerdrFixtureEvent) => observation.receive(event));
+		child.once("error", (error: NodeJS.ErrnoException) => observation.fail(`Host subprocess error: ${error.code ?? "UNKNOWN"}`));
+		child.once("exit", (code, signal) => { if (!stopping) observation.fail(`Host exited before TERM: ${code}/${signal}`); });
+		child.stderr!.on("data", (v) => { errors += v; });
+		child.stdout!.on("data", (v) => { output += v; if (!ready && output.includes("No live jobs.")) { ready = true; observation.receive({ fixture: "herdr", kind: "hostReady" }); } });
 		const events = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-		const waitFor = async (condition: () => boolean) => { for (let n = 0; n < 300 && !condition(); n++) await delay(10); assert.ok(condition(), `Host fixture deadline: ${errors}`); };
-		await waitFor(() => output.includes("No live jobs."));
+		await observation.wait("Host ready", (events) => events.some((e) => e.kind === "hostReady"));
 		assert.equal(loadProjectReceipt(receipt.launchId, options).stage, "ready");
+		if (mode !== "invalid") {
+			await observation.wait("Observer ready", (events) => events.some((e) => e.kind === "observer" && e.phase === "ready"));
+			await observation.report(1); // Real execFile callback completion, not merely observer setup or log appearance.
+		}
 		if (mode === "success") {
-			await waitFor(() => events().length === 1);
-			const changed = once(child, "message"); child.send("working"); await changed;
-			await waitFor(() => events().length === 2);
-			const idle = once(child, "message"); child.send("idle"); await idle;
-			await waitFor(() => events().length === 3);
-		} else if (mode === "unavailable") await waitFor(() => events().length === 1);
-		const exited = once(child, "exit"); child.kill("SIGTERM"); assert.deepEqual(await exited, [0, null], errors);
+			child.send("working");
+			await observation.wait("Working committed", (events) => events.some((e) => e.kind === "transition" && e.state === "working"));
+			await observation.report(2);
+			child.send("idle");
+			await observation.wait("Idle committed", (events) => events.some((e) => e.kind === "transition" && e.state === "idle"));
+			await observation.report(3);
+		}
+		const exited = once(child, "exit"); stopping = true; child.kill("SIGTERM"); assert.deepEqual(await exited, [0, null], errors);
+		await closed; observation.assertComplete();
 		assert.equal(loadProjectReceipt(receipt.launchId, options).stage, "ready", "optional reporter failure never becomes a launch failure");
 		if (mode === "invalid") { assert.deepEqual(events(), []); assert.equal(errors, "Herdr reporting disabled: invalid pane reporting metadata.\n"); }
 		else {
-			const expected = mode === "success" ? ["idle", "working", "idle"] : ["idle"];
-			assert.deepEqual(events().map((event) => event.args), [...expected.map((state) => ["pane", "report-agent", "w1:p2", "--source", "dchat", "--agent", "dchat", "--state", state]), ["pane", "release-agent", "w1:p2", "--source", "dchat", "--agent", "dchat"]]);
+			assert.deepEqual(events().map((event) => event.args), expected);
 			for (const event of events()) {
 				// macOS may add this encoding hint on Node startup; it is not inherited reporting context.
 				delete event.env.__CF_USER_TEXT_ENCODING;
@@ -86,5 +108,6 @@ for (const mode of ["success", "unavailable", "invalid"] as const) {
 			}
 			assert.equal(errors, "", "private subprocess stderr never escapes");
 		}
+		passed = true;
 	});
 }
