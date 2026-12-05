@@ -12,6 +12,24 @@ import { prepareProjectTarget, loadProjectReceipt } from "../src/project-state.t
 import { projectHerdrEnvironment, projectHostEnvironment } from "../src/project-host.ts";
 import type { LaunchIntent } from "../src/project-launch-protocol.ts";
 
+/** Exact closed record, not a filter: every extra field/line/raw subprocess byte remains a failure. */
+function assertHostStderr(actual: string, launchId: string, pid: number, invalidMetadata = false): void {
+	const warning = invalidMetadata ? "Herdr reporting disabled: invalid pane reporting metadata.\n" : "";
+	const lifecycle = { type: "projectHostLifecycle", launchId, pid, state: "stopping", reason: "signal", signal: "SIGTERM" };
+	assert.equal(actual, warning + JSON.stringify(lifecycle) + "\n", "only the known diagnostic and exact finite lifecycle record may escape; never private subprocess stderr");
+}
+
+test("headless stderr assertion rejects unknown/private fields and arbitrary extra output", () => {
+	const lifecycle = { type: "projectHostLifecycle", launchId: "owned-fixture", pid: 1, state: "stopping", reason: "signal", signal: "SIGTERM" };
+	const valid = JSON.stringify(lifecycle) + "\n";
+	assertHostStderr(valid, "owned-fixture", 1);
+	for (const invalid of [valid + "private fake CLI failure\n", valid + "{}\n", valid + "\n",
+		JSON.stringify({ ...lifecycle, privatePayload: "not-allowed" }) + "\n",
+		JSON.stringify({ ...lifecycle, reason: "unknown" }) + "\n",
+		JSON.stringify({ ...lifecycle, pid: 2 }) + "\n"])
+		assert.throws(() => assertHostStderr(invalid, "owned-fixture", 1));
+});
+
 for (const mode of ["success", "unavailable", "invalid"] as const) {
 	test(`actual receipt host: optional Herdr ${mode}, clean explicit telemetry context and own-source release`, { timeout: 15_000 }, async (t) => {
 		const dir = realpathSync(mkdtempSync("/tmp/dhb-")), home = join(dir, "home"), cwd = join(dir, "project"), ipc = join(dir, "ipc");
@@ -75,7 +93,7 @@ for (const mode of ["success", "unavailable", "invalid"] as const) {
 		} else if (mode === "unavailable") await waitFor(() => events().length === 1);
 		const exited = once(child, "exit"); child.kill("SIGTERM"); assert.deepEqual(await exited, [0, null], errors);
 		assert.equal(loadProjectReceipt(receipt.launchId, options).stage, "ready", "optional reporter failure never becomes a launch failure");
-		if (mode === "invalid") { assert.deepEqual(events(), []); assert.equal(errors, "Herdr reporting disabled: invalid pane reporting metadata.\n"); }
+		if (mode === "invalid") { assert.deepEqual(events(), []); assertHostStderr(errors, receipt.launchId, child.pid!, true); }
 		else {
 			const expected = mode === "success" ? ["idle", "working", "idle"] : ["idle"];
 			assert.deepEqual(events().map((event) => event.args), [...expected.map((state) => ["pane", "report-agent", "w1:p2", "--source", "dchat", "--agent", "dchat", "--state", state]), ["pane", "release-agent", "w1:p2", "--source", "dchat", "--agent", "dchat"]]);
@@ -84,7 +102,7 @@ for (const mode of ["success", "unavailable", "invalid"] as const) {
 				delete event.env.__CF_USER_TEXT_ENCODING;
 				assert.deepEqual(event.env, safe, "only the explicit known reporting tuple and clean PATH reach the fake CLI");
 			}
-			assert.equal(errors, "", "private subprocess stderr never escapes");
+			assertHostStderr(errors, receipt.launchId, child.pid!);
 		}
 	});
 }
