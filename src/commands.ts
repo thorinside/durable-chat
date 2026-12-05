@@ -247,6 +247,9 @@ export function printHelp(command: "main" | "jobs" = "main"): void {
 	line("durable-chat watch [--follow]    live job board until jobs settle");
 	line("durable-chat acp                attach-only ACP stdio frontend for existing Main");
 	line("durable-chat acp list           running Mains as JSON, each with its --endpoint");
+	line("durable-chat launches list [--limit N] [--offset N]  owner-local launch metadata and current liveness (JSON)");
+	line("durable-chat project protocol|inspect|prepare|receipt|host  trusted runner helpers; receipt/host require --launch-id");
+	line("durable-chat project journal-protocol|journal-describe|journal  optional metadata journal; describe initializes metadata only");
 	line("durable-chat acp serve          foreground stdio ACP host; isolated new/load sessions, no TUI");
 	line("  --sessions-dir <directory>    ACP-only registry/stores (default: $XDG_DATA_HOME/durable-chat/acp or ~/.local/share/durable-chat/acp)");
 	line("  --config <file> --provider <name> --model <id> select existing agent configuration/auth");
@@ -255,6 +258,9 @@ export function printHelp(command: "main" | "jobs" = "main"): void {
 	line("durable-chat compact [focus]     compact the main conversation");
 	line("durable-chat reset [handoff]     reset the main context");
 	line("durable-chat info                store, model, limits, tools, MCP status");
+	line("durable-chat project recover --launch-id <uuid>  explicit offline WAL maintenance using a local receipt");
+	line("  or --store <canonical-path> [--expected-identity <dev:ino:birthtimeMs>]  owner-selected historical store; launch eligibility remains unknown");
+	line("  Never starts Main or retries a launch; live/uncertain ownership blocks recovery.");
 	line("durable-chat state fork          fork the selected state into this folder (--store selects a source)");
 	line("durable-chat config ...          path/show/keys/init/edit/get/set/unset");
 	line("");

@@ -1,3 +1,4 @@
+import { closeRuntimeResources } from "./project-host-shutdown.ts";
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { acquireStoreLease } from "./project-launch-lock.ts";
 import { ProjectLaunchSource } from "./project-source.ts";
@@ -364,11 +365,9 @@ async function openConfiguredRuntime(
 		const close = (release: boolean): Promise<void> => {
 			closing ??= (async () => {
 				try {
-					try { await closeAcp?.(); } finally { await harness?.close(context); }
-				} finally {
-					try { await mcp?.close(); }
-					finally { try { await codemode?.close(); } finally { if (release) releaseLock(); } }
-				}
+					await closeRuntimeResources({ acp: closeAcp, harness: () => harness!.close(context),
+						mcp: () => mcp!.close(), codemode: () => codemode?.close() ?? Promise.resolve() });
+				} finally { if (release) releaseLock(); }
 			})();
 			return closing;
 		};

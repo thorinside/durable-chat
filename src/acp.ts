@@ -324,6 +324,7 @@ export async function serveMain(
 	const cursorSecret = randomBytes(32);
 	const agentAnchors = new Map<string, { minEntryId: number; skipRequestId?: string }>();
 	const sockets = new Set<Socket>();
+	let closing = false;
 	// Only called after acquiring the store's exclusive owner lock. A prior owner's stale socket is not another runtime.
 	try {
 		const old = lstatSync(address);
@@ -352,6 +353,7 @@ export async function serveMain(
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
 	const server = createServer((socket) => {
+		if (closing) { socket.destroy(); return; }
 		sockets.add(socket);
 		let initialized = false;
 		let sharedMain = false;
@@ -507,6 +509,7 @@ export async function serveMain(
 		// Serialize admission, not long-running prompt waits: stop/new input must remain responsive.
 		let admission = Promise.resolve();
 		const handle = async (message: AcpMessage) => {
+			if (closing) { socket.destroy(); return; }
 			const { id, method, params = {} } = message;
 			const reply = (result: unknown) => {
 				if (id !== undefined) send({ id, result });
@@ -874,9 +877,11 @@ export async function serveMain(
 	});
 	runtime.projectLaunch.bind(sessionId, runtimeId);
 	return async () => {
+		closing = true;
 		runtime.projectLaunch.unbind();
+		const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
 		for (const socket of sockets) socket.destroy();
-		await new Promise<void>((resolve) => server.close(() => resolve()));
+		await stopped;
 		try {
 			unlinkSync(address);
 		} catch {}

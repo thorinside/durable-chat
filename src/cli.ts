@@ -32,6 +32,10 @@ import { PROJECT_HELPER_VERSION, PROJECT_TARGET_VALIDATION_VERSION, errorResult,
 import { loadProjectReceipt, prepareProjectTarget } from "./project-state.ts";
 import { hostProject } from "./project-host.ts";
 import { inspectProjectTargetForLaunch } from "./project-target.ts";
+import { recoverProjectStore } from "./project-recover.ts";
+import { JOURNAL_PROTOCOL, journalLaunchAttempt, recordLaunchJournal } from "./project-launch-journal.ts";
+import { listProjectLaunches } from "./project-launch-list.ts";
+import { describeLaunchJournal } from "./project-journal-append.ts";
 
 const OPTIONS = {
 	store: { type: "string" as const },
@@ -41,6 +45,9 @@ const OPTIONS = {
 	endpoint: { type: "string" as const },
 	"sessions-dir": { type: "string" as const },
 	"launch-id": { type: "string" as const },
+	"expected-identity": { type: "string" as const },
+	limit: { type: "string" as const },
+	offset: { type: "string" as const },
 	force: { type: "boolean" as const, default: false },
 	local: { type: "boolean" as const, default: false },
 	plain: { type: "boolean" as const, default: false },
@@ -318,22 +325,38 @@ async function main(): Promise<void> {
 		return;
 	}
 	const command = positionals[0];
+	if (command === "launches") {
+		try {
+			if (positionals.length !== 2 || positionals[1] !== "list" || Object.entries(values).some(([key, value]) => !["limit", "offset"].includes(key) && value !== undefined && value !== false)) launchError("projectLaunchInvalid");
+			const result = await listProjectLaunches({ ...(values.limit === undefined ? {} : { limit: Number(values.limit) }), ...(values.offset === undefined ? {} : { offset: Number(values.offset) }) });
+			process.stdout.write(`${JSON.stringify(result)}\n`);
+		} catch (error) { process.stdout.write(`${JSON.stringify(errorResult(error))}\n`); process.exitCode = 1; }
+		return;
+	}
 	if (command === "project") {
 		try {
+			if (positionals.length === 2 && positionals[1] === "recover") {
+				if (Object.entries(values).some(([key, value]) => !["launch-id", "store", "expected-identity"].includes(key) && value !== undefined && value !== false) || (values["launch-id"] !== undefined) === (values.store !== undefined) || (values["expected-identity"] !== undefined && values.store === undefined)) launchError("projectLaunchInvalid");
+				process.stdout.write(`${JSON.stringify(recoverProjectStore(values["launch-id"] !== undefined ? { launchId: values["launch-id"] } : { storePath: values.store!, expectedIdentity: values["expected-identity"] }))}\n`);
+				return;
+			}
 			if (positionals.length !== 2 || Object.entries(values).some(([key, value]) => key !== "launch-id" && value !== undefined && value !== false)) launchError("projectLaunchInvalid");
 			const sub = positionals[1];
 			if ((sub === "host" || sub === "receipt") !== (values["launch-id"] !== undefined)) launchError("projectLaunchInvalid");
+			if (sub === "journal-describe") { process.stdout.write(`${JSON.stringify(describeLaunchJournal())}\n`); return; }
+			if (sub === "journal-protocol") { process.stdout.write(`${JSON.stringify(JOURNAL_PROTOCOL)}\n`); return; }
 			if (sub === "protocol") { process.stdout.write(`${JSON.stringify({ version: PROJECT_HELPER_VERSION, projectLaunch: 1, projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION, sourceProof: "ownerIntent", host: "receipt" })}\n`); return; }
 			if (sub === "host") { await hostProject(values["launch-id"]!); return; }
 			if (sub === "receipt") { process.stdout.write(`${JSON.stringify(loadProjectReceipt(values["launch-id"]!))}\n`); return; }
-			if (sub !== "inspect" && sub !== "prepare") launchError("projectLaunchInvalid");
+			if (sub !== "inspect" && sub !== "prepare" && sub !== "journal") launchError("projectLaunchInvalid");
 			let bytes = 0, text = "";
 			for await (const chunk of process.stdin) { bytes += Buffer.byteLength(chunk); if (bytes > 64 * 1024) launchError("projectLaunchInvalid"); text += String(chunk); }
 			let input: unknown;
 			try { input = JSON.parse(text); } catch { launchError("projectLaunchInvalid"); }
-			const result = sub === "inspect" ? await inspectProjectTargetForLaunch(parseTarget(input)) : await (async () => {
+			const result = sub === "journal" ? (() => { recordLaunchJournal(input); return { version: 1, recorded: true }; })() : sub === "inspect" ? await inspectProjectTargetForLaunch(parseTarget(input)) : await (async () => {
 				if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || !("intent" in input)) return launchError("projectLaunchInvalid");
-				return prepareProjectTarget(parseIntent(input.intent));
+				const intent = parseIntent(input.intent);
+				return journalLaunchAttempt({ launchId: intent.launchId, requestId: intent.requestId, projectId: intent.target.projectId, checkoutId: intent.target.checkoutId, stage: "prepare", paths: { cwd: intent.target.cwd } }, () => prepareProjectTarget(intent));
 			})();
 			process.stdout.write(`${JSON.stringify(result)}\n`);
 		} catch (error) { process.stdout.write(`${JSON.stringify(errorResult(error))}\n`); process.exitCode = 1; }
