@@ -64,15 +64,26 @@ export function initializeJournalSchema(db: DatabaseSync): void {
 		marker(db); db.exec("COMMIT");
 	} catch (error) { db.exec("ROLLBACK"); throw error; }
 }
+function assertPinnedRegular(stat: BigIntStats, expectedIdentity: string): void {
+	const uid = process.getuid?.();
+	if (!stat.isFile() || stat.nlink !== 1n || uid === undefined || stat.uid !== BigInt(uid) || (stat.mode & 0o077n) !== 0n) return launchError("projectLaunchStateUnsafe");
+	if (identity(stat) !== expectedIdentity) return launchError("projectLaunchConflict");
+}
+function pinPrivateRegular(path: string, expectedIdentity: string): number {
+	// O_NOFOLLOW does not stop a replacement FIFO from blocking open itself. Do not read until fstat validates the FD.
+	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try { assertPinnedRegular(fstatSync(fd, { bigint: true }), expectedIdentity); return fd; }
+	catch (error) { closeSync(fd); throw error; }
+}
 function openPinned(path: string, expectedIdentity: string): { db: DatabaseSync; check(): void; close(): void } {
 	assertSidecars(path);
-	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+	const fd = pinPrivateRegular(path, expectedIdentity);
 	let db: DatabaseSync | undefined;
 	try {
-		const pinned = fstatSync(fd, { bigint: true });
 		const check = () => {
+			assertPinnedRegular(fstatSync(fd, { bigint: true }), expectedIdentity);
 			const current = privateStat(path);
-			if (identity(pinned) !== expectedIdentity || identity(fstatSync(fd, { bigint: true })) !== expectedIdentity || identity(current) !== expectedIdentity) return launchError("projectLaunchConflict");
+			if (identity(current) !== expectedIdentity) return launchError("projectLaunchConflict");
 		};
 		check();
 		const header = Buffer.alloc(20);
@@ -95,9 +106,9 @@ export function describeLaunchJournal(options: JournalStoreOptions = {}): Journa
 	assertSidecars(path);
 	// Brand-new empty files can only be initialized by this explicit public owner seam.
 	if (before.size === 0n) {
-		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+		const fd = pinPrivateRegular(path, identity(before));
 		try {
-			const check = () => { if (identity(fstatSync(fd, { bigint: true })) !== identity(before) || identity(privateStat(path)) !== identity(before)) return launchError("projectLaunchConflict"); };
+			const check = () => { assertPinnedRegular(fstatSync(fd, { bigint: true }), identity(before)); if (identity(privateStat(path)) !== identity(before)) return launchError("projectLaunchConflict"); };
 			check();
 			const db = new DatabaseSync(pathToFileURL(path).href + "?mode=rw");
 			try { check(); db.exec(`PRAGMA busy_timeout=${JOURNAL_BUSY_TIMEOUT_MS}; PRAGMA synchronous=FULL`); initializeJournalSchema(db); check(); }

@@ -119,3 +119,19 @@ test("legitimate legacy journal-only metadata is branded without inventing owner
 		assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='receipts'").get(), undefined);
 	} finally { db.close(); }
 });
+
+test("FIFO replacement cannot block the metadata pin before descriptor validation", (t) => {
+	const dir = realpathSync(mkdtempSync("/tmp/dja-fifo-")); t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const options = { registryDir: join(dir, "metadata") }, descriptor = describeLaunchJournal(options);
+	renameSync(descriptor.registryPath, descriptor.registryPath + ".retained");
+	const fifo = spawnSync("/usr/bin/mkfifo", ["-m", "600", descriptor.registryPath], { encoding: "utf8" });
+	assert.equal(fifo.status, 0, fifo.stderr);
+	const module = new URL("../src/project-journal-append.ts", import.meta.url).href;
+	const child = spawnSync(process.execPath, ["--input-type=module", "-e", `import {tryAppendExistingLaunchJournal} from ${JSON.stringify(module)};process.stdout.write("before-append\\n");const result=tryAppendExistingLaunchJournal(${JSON.stringify(descriptor)},${JSON.stringify(event())},${JSON.stringify(options)});process.stdout.write(JSON.stringify(result)+"\\n");if(result.state!=="notRecorded")process.exitCode=2;`], {
+		env: { PATH: process.env.PATH, HOME: dir, NODE_NO_WARNINGS: "1" }, encoding: "utf8", timeout: 1000, killSignal: "SIGKILL",
+	});
+	assert.match(child.stdout, /^before-append\n/);
+	assert.equal(child.error, undefined, `pin blocked until the owned child deadline: ${child.error}`);
+	assert.equal(child.status, 0, child.stderr);
+	assert.equal(JSON.parse(child.stdout.trim().split("\n")[1]!).state, "notRecorded");
+});
