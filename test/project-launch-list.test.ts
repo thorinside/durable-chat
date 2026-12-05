@@ -126,3 +126,30 @@ test("authoritative append order wins tied or backwards clocks without discardin
 	assert.deepEqual([first.launches[0]!.launchId, second.launches[0]!.launchId], [launchId, other].sort());
 	assert.equal(first.hasMore, true); assert.equal(second.hasMore, false);
 });
+
+test("absent legacy identity stays unknown but present malformed identities are visibly unsafe", async (t) => {
+	const dir = realpathSync(mkdtempSync("/tmp/dll-identity-")); t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const options = { registryDir: join(dir, "registry") }, launchId = randomUUID();
+	const { digest, ProjectLaunchError } = await import("../src/project-launch-protocol.ts");
+	recordLaunchJournal({ version: 1, eventId: randomUUID(), launchId, stage: "host", outcome: "started", at: Date.now() }, options);
+	const storePath = join(dir, "never-open-conversation.sqlite"), registry = join(options.registryDir, "registry.sqlite");
+	const receipt = { version: 1, launchId, requestId: randomUUID(), intentHash: "a".repeat(64), requestHash: "b".repeat(64), creator: { kind: "apiKey", id: "owner" },
+		target: { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd: dir, routeRevision: "one" }, cwd: dir, storePath, physicalKey: digest({ storePath }), stateMode: "reused", stage: "prepared" };
+	const db = new DatabaseSync(registry);
+	try {
+		db.exec("CREATE TABLE receipts (launchId TEXT PRIMARY KEY,requestKey TEXT NOT NULL UNIQUE,requestHash TEXT NOT NULL,data TEXT NOT NULL)");
+		db.prepare("INSERT INTO receipts VALUES (?,?,?,?)").run(launchId, "fixture-key", receipt.requestHash, JSON.stringify(receipt));
+		assert.equal((await listProjectLaunches(options)).launches[0]!.liveness.state, "unknown");
+		db.prepare("UPDATE receipts SET data=?").run(JSON.stringify({ ...receipt, storeIdentity: "1:2:3.4" }));
+		assert.equal((await listProjectLaunches(options)).launches[0]!.liveness.state, "unknown");
+		for (const storeIdentity of [false, "", { broken: true }, null, { version: 2, value: "1:2:3" }]) {
+			db.prepare("UPDATE receipts SET data=?").run(JSON.stringify({ ...receipt, storeIdentity }));
+			const before = readFileSync(registry);
+			await assert.rejects(listProjectLaunches(options), (error: unknown) => error instanceof ProjectLaunchError && error.code === "projectLaunchStateUnsafe");
+			assert.deepEqual(readFileSync(registry), before);
+		}
+		db.prepare("UPDATE receipts SET data=?").run(JSON.stringify({ ...receipt, version: 2 }));
+		await assert.rejects(listProjectLaunches(options), (error: unknown) => error instanceof ProjectLaunchError && error.code === "projectLaunchStateUnsafe");
+	} finally { db.close(); }
+	assert.equal(readdirSync(dir).includes("never-open-conversation.sqlite"), false);
+});

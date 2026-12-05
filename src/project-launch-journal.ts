@@ -4,7 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
 import { projectRegistryDirectory, type ProjectStoreOptions } from "./project-state.ts";
-import { canonical, errorResult, isProjectLaunchCode, keys, launchError, object, parseSource, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
+import { canonical, errorResult, isProjectLaunchCode, keys, launchError, object, parseSource, parseStoreIdentity, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
 
 export const JOURNAL_PROTOCOL = { version: 1, projectJournal: 1 } as const;
 const STAGES = ["protocol", "inspect", "prepare", "host", "reconcile", "observe"] as const;
@@ -50,10 +50,10 @@ export function parseJournalEvent(value: unknown): LaunchJournalEvent {
 function parseHost(value: unknown): HostObservation {
 	const v = object(value);
 	keys(v, ["version", "launchId", "mainId", "runtimeId", "hostPid", "observedAt", "cwd", "storePath", "physicalKey", "storeIdentity", "acpEndpoint", "paneId", "serverLocation", "serverSocket"]);
-	const source = parseSource({ mainId: v.mainId, runtimeId: v.runtimeId });
-	if (v.version !== 1 || !Number.isSafeInteger(v.hostPid) || Number(v.hostPid) < 1 || typeof v.physicalKey !== "string" || !/^[0-9a-f]{64}$/.test(v.physicalKey) || typeof v.storeIdentity !== "string" || !/^\d+:\d+:\d+(?:\.\d+)?$/.test(v.storeIdentity) || (v.paneId !== undefined && (typeof v.paneId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/.test(v.paneId)))) return launchError("projectLaunchInvalid");
+	const source = parseSource({ mainId: v.mainId, runtimeId: v.runtimeId }), storeIdentity = parseStoreIdentity(v.storeIdentity);
+	if (v.version !== 1 || !Number.isSafeInteger(v.hostPid) || Number(v.hostPid) < 1 || typeof v.physicalKey !== "string" || !/^[0-9a-f]{64}$/.test(v.physicalKey) || (v.paneId !== undefined && (typeof v.paneId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/.test(v.paneId)))) return launchError("projectLaunchInvalid");
 	return { version: 1, launchId: uuid(v.launchId), ...source, hostPid: Number(v.hostPid), observedAt: time(v.observedAt),
-		cwd: metadataPath(v.cwd), storePath: metadataPath(v.storePath), acpEndpoint: metadataPath(v.acpEndpoint), physicalKey: v.physicalKey, storeIdentity: v.storeIdentity,
+		cwd: metadataPath(v.cwd), storePath: metadataPath(v.storePath), acpEndpoint: metadataPath(v.acpEndpoint), physicalKey: v.physicalKey, storeIdentity,
 		...(v.paneId === undefined ? {} : { paneId: v.paneId as string }),
 		...(v.serverLocation === undefined ? {} : { serverLocation: metadataPath(v.serverLocation) }),
 		...(v.serverSocket === undefined ? {} : { serverSocket: metadataPath(v.serverSocket) }) };

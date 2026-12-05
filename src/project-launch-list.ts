@@ -6,7 +6,7 @@ import { readFrames, SHARED_MAIN } from "./acp.ts";
 import { protectedAncestors } from "./project-launch-lock.ts";
 import { readLaunchMetadata, metadataPath, type HostObservation } from "./project-launch-journal.ts";
 import { storeIdentity, type ProjectStoreOptions } from "./project-state.ts";
-import { canonical, digest, launchError, object, parseLiveTargetEvidence, parseTarget, uuid, type LaunchTarget } from "./project-launch-protocol.ts";
+import { canonical, digest, launchError, object, parseLiveTargetEvidence, parseStoreIdentity, parseTarget, uuid, type LaunchTarget } from "./project-launch-protocol.ts";
 
 type OwnerFacts = { target: LaunchTarget; cwd: string; storePath: string; physicalKey: string; storeIdentity: string; mainId: string; runtimeId: string; acpEndpoint: string };
 export type LaunchLiveness = { state: "live" | "unavailable" | "unknown"; observedAt: number };
@@ -54,7 +54,7 @@ function receiptMetadata(raw: unknown) {
 		stage: String(r.stage), stateMode: String(r.stateMode),
 		...(r.mainId === undefined ? {} : { mainId: r.mainId as string }),
 		...(r.runtimeId === undefined ? {} : { runtimeId: uuid(r.runtimeId) }),
-		...(typeof r.storeIdentity === "string" && /^\d+:\d+:\d+(?:\.\d+)?$/.test(r.storeIdentity) ? { storeIdentity: r.storeIdentity } : {}) };
+		...(Object.hasOwn(r, "storeIdentity") ? { storeIdentity: parseStoreIdentity(r.storeIdentity, "projectLaunchStateUnsafe") } : {}) };
 }
 export async function listProjectLaunches(options: ProjectStoreOptions & { limit?: number; offset?: number; ipcDirectory?: string } = {}) {
 	const limit = options.limit ?? 50, offset = options.offset ?? 0;
