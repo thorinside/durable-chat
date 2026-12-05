@@ -68,3 +68,16 @@ export function projectHostShutdown(options: {
 		},
 	};
 }
+
+/** Keep dedicated-host signal ownership for the entire cleanup, including an ordinary close later signalled. */
+export function projectHostSignals(shutdown: ReturnType<typeof projectHostShutdown>) {
+	const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+	const handlers = signals.map(name => () => shutdown.request(name));
+	for (const [index, name] of signals.entries()) process.on(name, handlers[index]!);
+	return async () => {
+		try { await shutdown.finish(); }
+		finally {
+			for (const [index, name] of signals.entries()) process.removeListener(name, handlers[index]!);
+		}
+	};
+}

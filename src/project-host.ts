@@ -1,4 +1,4 @@
-import { projectHostDiagnosticWriter, projectHostShutdown } from "./project-host-shutdown.ts";
+import { projectHostDiagnosticWriter, projectHostShutdown, projectHostSignals } from "./project-host-shutdown.ts";
 import { openRuntime } from "./harness.ts";
 import { resolveConfig } from "./config.ts";
 import { readMcpServers } from "./mcp.ts";
@@ -88,9 +88,7 @@ export async function hostProject(id: string): Promise<void> {
 		exit: (code) => process.exit(code),
 		report,
 	});
-	const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-	const handlers = signals.map((name) => () => shutdown.request(name));
-	for (const [index, name] of signals.entries()) process.on(name, handlers[index]!);
+	const finishShutdown = projectHostSignals(shutdown);
 	try {
 		const owner = runtime.projectLaunch.hint();
 		if (runtime.acpError || !owner) return launchError("projectLaunchInterrupted");
@@ -100,8 +98,7 @@ export async function hostProject(id: string): Promise<void> {
 		// The signal handler closes/checkpoints the runtime, causing the graph to settle/close.
 		await followJobs(runtime, { follow: true, signal: done.signal });
 	} finally {
-		for (const [index, name] of signals.entries()) process.removeListener(name, handlers[index]!);
-		await shutdown.finish();
+		await finishShutdown();
 	}
 }
 export { loadProjectReceipt };
