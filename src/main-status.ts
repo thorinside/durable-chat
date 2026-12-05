@@ -14,6 +14,7 @@ export function createMainStatusReporter(transport: {
 	let desired: MainState | undefined;
 	let reported: MainState | undefined;
 	let pending: Promise<void> | undefined;
+	let revision = 0;
 	let attempted = false;
 	let closed = false;
 	let generation = 0;
@@ -22,18 +23,26 @@ export function createMainStatusReporter(transport: {
 
 	function update(state: MainState) {
 		desired = state;
+		revision++;
 		if (closed || pending || desired === reported) return;
+		let drainedRevision = revision;
 		attempted = true;
 		// Serialize reports and coalesce streaming updates instead of reporting per delta.
 		pending = (async () => {
 			while (!closed && desired !== undefined && desired !== reported) {
 				const next = desired;
+				drainedRevision = revision;
 				let sent = false;
 				try { sent = await transport.send(next); } catch { /* Optional telemetry. */ }
 				if (!sent) { reported = undefined; break; }
 				reported = next;
 			}
-		})().finally(() => { pending = undefined; });
+		})().finally(() => {
+			pending = undefined;
+			// An observer may advance after the loop exits but before this microtask.
+			// Re-drain only a new observation, never spin/retry a failed send by itself.
+			if (desired !== undefined && revision !== drainedRevision) update(desired);
+		});
 	}
 
 	function stopWatching() {
