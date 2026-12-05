@@ -11,13 +11,14 @@ Built on `@earendil-works/pi-durable` 1.5.2 (SQLite storage), `pi-ai`, `pi-schem
 
 Maintainer overview: [docs/HANDOFF.md](docs/HANDOFF.md).
 Release process: [docs/RELEASING.md](docs/RELEASING.md).
-1.2.0 release notes: [docs/releases/1.2.0.md](docs/releases/1.2.0.md).
+1.2.1 release notes: [docs/releases/1.2.1.md](docs/releases/1.2.1.md).
 
 ## Install and run
 
 Requires Node >= 22.19 (developed on Node 26).
 
-Install from [npm](https://www.npmjs.com/package/durable-chat):
+Install the registry-published version from [npm](https://www.npmjs.com/package/durable-chat)
+(1.2.1 npm publication is deferred, so this may install an older version):
 
 ```sh
 npm install -g durable-chat
@@ -25,10 +26,10 @@ dchat help
 dchat --provider faux --no-mcp ask "hello"  # offline; no model account required
 ```
 
-Alternatively, install the reviewed archive from the [GitHub release](https://github.com/thorinside/durable-chat/releases):
+For 1.2.1, install the reviewed archive from the [GitHub release](https://github.com/thorinside/durable-chat/releases/tag/v1.2.1):
 
 ```sh
-npm install --global https://github.com/thorinside/durable-chat/releases/download/v1.0.0/durable-chat-1.0.0.tgz
+npm install --global https://github.com/thorinside/durable-chat/releases/download/v1.2.1/durable-chat-1.2.1.tgz
 ```
 
 For a source checkout:
