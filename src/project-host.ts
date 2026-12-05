@@ -30,11 +30,16 @@ export function projectHerdrEnvironment(input: NodeJS.ProcessEnv): NodeJS.Proces
 		const info = lstatSync(socket);
 		if (!info.isSocket() || !process.getuid || info.uid !== process.getuid() || (info.mode & 0o022) !== 0) throw new Error();
 		protectedAncestors(dirname(socket));
+		let trustedCommand = command;
 		if (command !== undefined) {
 			if (!absolute(command)) throw new Error();
 			const bin = statSync(command);
 			if (!bin.isFile() || (bin.uid !== 0 && bin.uid !== process.getuid()) || (bin.mode & 0o022) !== 0 || (bin.mode & 0o111) === 0) throw new Error();
-			protectedAncestors(dirname(realpathSync(command)));
+			// An untrusted location skips only the binary; the pane/socket telemetry is still recorded.
+			if (!launcherBinaryAncestors(dirname(realpathSync(command)))) {
+				trustedCommand = undefined;
+				process.stderr.write("Herdr status reporting skips HERDR_BIN_PATH: its directory is writable by other users.\n");
+			}
 		}
 		const paths = (input.PATH ?? "/usr/bin:/bin").split(delimiter).filter((path) => {
 			try {
@@ -45,11 +50,23 @@ export function projectHerdrEnvironment(input: NodeJS.ProcessEnv): NodeJS.Proces
 			} catch { return false; }
 		});
 		return { HERDR_ENV: "1", HERDR_PANE_ID: pane, HERDR_SOCKET_PATH: realpathSync(socket),
-			...(command === undefined ? {} : { HERDR_BIN_PATH: realpathSync(command) }), PATH: paths.length ? paths.join(delimiter) : "/usr/bin:/bin" };
+			...(trustedCommand === undefined ? {} : { HERDR_BIN_PATH: realpathSync(trustedCommand) }), PATH: paths.length ? paths.join(delimiter) : "/usr/bin:/bin" };
 	} catch {
 		// Missing metadata is normal for manual callers; malformed metadata disables only optional reporting.
 		process.stderr.write("Herdr reporting disabled: invalid pane reporting metadata.\n");
 		return;
+	}
+}
+/** The launcher passes the Herdr binary it already resolved and executes itself. Package-manager prefixes
+ * such as Homebrew's are group-writable by design, so accept directories owned by root or this user that
+ * are not world-writable (sticky directories excepted). Foreign owners and world-writable paths fail.
+ */
+function launcherBinaryAncestors(path: string): boolean {
+	for (let current = realpathSync(path); ; current = dirname(current)) {
+		const info = lstatSync(current);
+		if (!info.isDirectory() || (process.getuid && info.uid !== 0 && info.uid !== process.getuid())
+			|| ((info.mode & 0o002) !== 0 && (info.mode & 0o1000) === 0)) return false;
+		if (current === dirname(current)) return true;
 	}
 }
 function configuredAuthVariables(storePath: string, cwd: string, base: NodeJS.ProcessEnv): string[] {
