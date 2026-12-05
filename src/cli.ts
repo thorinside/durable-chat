@@ -27,7 +27,7 @@ import { selectModel, type RuntimeNotice } from "./models.ts";
 import { rollbackChoices, rollbackSource } from "./rollback.ts";
 import type { InteractiveExit } from "./reboot.ts";
 import { forkLocalState } from "./state.ts";
-import { createHerdrReporter } from "./herdr.ts";
+import { createTerminalStatusReporter } from "./herdr-core.ts";
 import { PROJECT_HELPER_VERSION, PROJECT_TARGET_VALIDATION_VERSION, errorResult, launchError, parseIntent, parseTarget } from "./project-launch-protocol.ts";
 import { loadProjectReceipt, prepareProjectTarget } from "./project-state.ts";
 import { hostProject } from "./project-host.ts";
@@ -432,12 +432,12 @@ async function main(): Promise<void> {
 		throw error;
 	}
 
-	let herdr: ReturnType<typeof createHerdrReporter>;
+	let terminalStatus: ReturnType<typeof createTerminalStatusReporter>;
 	const runInteractive = async (mode: "plain" | "tui"): Promise<void> => {
-		herdr = createHerdrReporter();
+		terminalStatus = createTerminalStatusReporter();
 		let notice: RuntimeNotice | undefined;
 		for (;;) {
-			const detach = await herdr?.watch(runtime);
+			const detach = await terminalStatus?.watch(runtime);
 			const exit = await (mode === "plain" ? interactive(runtime, notice) : runTui(runtime, notice)).finally(detach);
 			notice = undefined;
 			if (exit === "quit") return;
@@ -572,7 +572,7 @@ async function main(): Promise<void> {
 		}
 	} finally {
 		try { await runtime.close(); }
-		finally { await herdr?.close(); }
+		finally { await terminalStatus?.close(); }
 	}
 }
 

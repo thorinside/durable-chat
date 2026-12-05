@@ -12,10 +12,10 @@ import { launchError, uuid } from "./project-launch-protocol.ts";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute } from "node:path";
 import { protectedAncestors } from "./project-launch-lock.ts";
-import { createHerdrReporter } from "./herdr.ts";
+import { coreTerminalEnvironment, createTerminalStatusReporter } from "./herdr-core.ts";
 
 const BASE = new Set(["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DCHAT_IPC_DIR", "LANG", "LC_ALL", "LC_CTYPE"]);
-const FORBIDDEN = /^(?:TMUX(?:_|$)|NODE_OPTIONS$|NODE_PATH$|HERDR_|DURABLE_|PI_MODEL_ID$|DCHAT_PROJECT_|SUBSTRATE_(?:EXECUTION|RUNNER|JOB|CLAIM|SOURCE|PROOF))/;
+const FORBIDDEN = /^(?:TMUX(?:_|$)|NODE_OPTIONS$|NODE_PATH$|HERDR_|HC_|DURABLE_|PI_MODEL_ID$|DCHAT_PROJECT_|SUBSTRATE_(?:EXECUTION|RUNNER|JOB|CLAIM|SOURCE|PROOF))/;
 /** A clean tmux client does not clean an existing server's pane environment. Enforce again in the host. */
 export function projectHostEnvironment(input: NodeJS.ProcessEnv, targetAuthVariables: readonly string[] = []): NodeJS.ProcessEnv {
 	const allowed = new Set([...BASE, ...targetAuthVariables.filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !FORBIDDEN.test(name))]);
@@ -93,7 +93,9 @@ async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>):
 	const receipt = verifyProjectHostReceipt(id);
 	Object.assign(context, { paths: { cwd: receipt.cwd, storePath: receipt.storePath } });
 	const original = { ...process.env };
-	const reporting = projectHerdrEnvironment(original);
+	// Capture validated, telemetry-only context before sanitization. Never restore HC_* to discovery.
+	const core = coreTerminalEnvironment(original);
+	const reporting = core && hostPresentation(process.stdin, process.stdout) === "chat" ? core : projectHerdrEnvironment(original);
 	const base = projectHostEnvironment(original);
 	// Discovery also has process.env fallbacks (notably DURABLE_MCP_CONFIG). Clean those before any config read.
 	for (const name of Object.keys(process.env)) if (!(name in base)) delete process.env[name];
@@ -102,7 +104,7 @@ async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>):
 	Object.assign(process.env, environment);
 	process.chdir(receipt.cwd);
 	const runtime = await openRuntime({ storePath: receipt.storePath, cwd: receipt.cwd, announceOwner: true, redactErrors: true });
-	const reporter = reporting ? createHerdrReporter(reporting) : undefined;
+	const reporter = reporting ? createTerminalStatusReporter(reporting) : undefined;
 	const done = new AbortController();
 	let detachReporter: (() => void) | undefined;
 	const shutdown = projectHostShutdown({
@@ -123,7 +125,7 @@ async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>):
 		try {
 			recordHostObservation({ version: 1, launchId: receipt.launchId, ...owner, hostPid: process.pid, observedAt: Date.now(),
 				cwd: receipt.cwd, storePath: receipt.storePath, physicalKey: receipt.physicalKey, storeIdentity: storeIdentity(runtime.storePath), acpEndpoint: ownerAddress(runtime.storePath),
-				...(reporting ? { paneId: reporting.HERDR_PANE_ID, serverSocket: reporting.HERDR_SOCKET_PATH, serverLocation: dirname(reporting.HERDR_SOCKET_PATH!) } : {}) });
+				...(reporting?.HERDR_SOCKET_PATH ? { paneId: reporting.HERDR_PANE_ID, serverSocket: reporting.HERDR_SOCKET_PATH, serverLocation: dirname(reporting.HERDR_SOCKET_PATH!) } : {}) });
 		} catch { process.stderr.write("Launch host metadata could not be recorded.\n"); }
 		// In a terminal (a Herdr pane) the hosted Main is the project's ordinary chat. Without one, keep the
 		// graph-follow owner path, with no input or prompt admission. Either way the signal handler
