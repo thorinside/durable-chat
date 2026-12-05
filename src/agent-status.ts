@@ -7,7 +7,7 @@ import type { MainState } from "./main-status.ts";
  * its run handler can be awaiting a sleeping agent, and report/handoff can be dormant.
  * A tool awaiting a shell/model/MCP result remains runnable and therefore busy.
  * Durable waits count through executable descendants or a now-ready continuation;
- * future sleeps do not.
+ * future sleeps do not themselves count, but do not suspend ordinary owned work.
  */
 export function agentGraphState(graph: TaskGraph): MainState {
 	const active = new Set<string>();
@@ -35,11 +35,15 @@ export function agentGraphState(graph: TaskGraph): MainState {
 		const key = String(node.id);
 		if (active.has(key)) continue;
 		active.add(key);
-		if (node.blocked || node.abortRequested || (node.state.status !== "pending"
-			&& node.state.status !== "running" && node.state.status !== "waiting" && node.state.status !== "completing")) continue;
+		if (node.abortRequested || (node.state.status === "completing" && node.state.outcome !== "completed")) continue;
+		if (node.state.status !== "pending" && node.state.status !== "running"
+			&& node.state.status !== "waiting" && node.state.status !== "sleeping" && node.state.status !== "completing") continue;
 		if (runnable(node)) return "working";
-		// A completing tool is only a holder, but its ordinary owned work can still
-		// execute and hold the generation open without appearing in waiting.on.
+		// Sleep/definition blocking apply only to this invocation in pi-durable 1.5.
+		// Ordinary owned tasks/conversations still schedule independently. Completed
+		// holders likewise wait for their work without listing it in waiting.on.
+		// Cancellation intent, unlike sleep/blocking, cascades to ordinary descendants;
+		// terminal tasks are absent from live snapshots (do not infer stale edges).
 		for (const child of owned.get(key) ?? []) pending.push(child);
 		for (const id of node.conversations) {
 			const conversation = String(id);
@@ -51,7 +55,7 @@ export function agentGraphState(graph: TaskGraph): MainState {
 			// Terminal dependencies leave the graph before the scheduler persists the
 			// waiter's next running state. It is already runnable: do not flash idle
 			// between a tool settling and its agent resuming (including after restart).
-			if (node.state.on.every((id) => graph.tasks[String(id)] === undefined)) return "working";
+			if (!node.blocked && node.state.on.every((id) => graph.tasks[String(id)] === undefined)) return "working";
 			for (const id of node.state.on) {
 				const child = graph.tasks[String(id)];
 				if (child) pending.push(child);

@@ -234,3 +234,92 @@ for (const viaConversation of [false, true]) {
 		assert.equal(reporterStates.at(-1), "idle", "no stale ownership after the child drains");
 	});
 }
+
+// Sleeping only suspends the holder's invocation, not its ordinary descendants.
+// Exact runtime graph: generation WAITING -> tool COMPLETING -> delegated
+// SLEEPING -> worker RUNNING, including the task-owned-conversation variant.
+for (const ownership of ["task", "conversation", "none"] as const) {
+	test(`real sleeping holder with ${ownership} worker ownership reports actual execution, not sleep alone`, { timeout: 15_000 }, async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "dchat-core-sleep-holder-"));
+		const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+		const worker = defineTask({
+			name: "test.worker", version: 1, initial: () => ({ phase: "run" }),
+			phases: { run: async (_task, runtime, ctx) => {
+				entered.resolve(); await release.promise;
+				await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), ctx);
+			} },
+		});
+		const delegated = defineTask({
+			name: "test.delegated", version: 1, initial: () => ({ phase: "run" }),
+			phases: {
+				run: async (_task, runtime, ctx) => {
+					await runtime.commit(async (tx) => {
+						if (ownership === "conversation") {
+							const conversation = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } });
+							await tx.createTask(worker, {}, { ownership: { kind: "conversation" }, conversationId: conversation.id });
+						} else if (ownership === "task") {
+							await tx.createTask(worker, {}, { ownership: { kind: "task", taskId: runtime.taskId } });
+						}
+						return { status: "sleeping", until: 61_000, checkpoint: { phase: "finish" } };
+					}, ctx);
+				},
+				finish: async (_task, runtime, ctx) => {
+					await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), ctx);
+				},
+			},
+		});
+		const extension = defineExtension({ name: "test.delegation", tasks: [delegated, worker], tools: [defineTool({
+			name: "delegate", description: "Admit owned durable work and return.", parameters: obj({}), replay: "safe",
+			execute: async (_args, api, ctx) => {
+				await api.createTask(delegated, {}, { ownership: { kind: "task", taskId: api.taskId } }, ctx);
+				return { output: [{ type: "text", text: "Admitted." }] };
+			},
+		})] });
+		const faux = fauxProvider();
+		faux.setResponses([fauxAssistantMessage(fauxToolCall("delegate", {}), { stopReason: "toolUse" }), fauxAssistantMessage("Done.")]);
+		const models = createModels(); models.setProvider(faux.provider);
+		const registry = createRegistry(); registry.install(extension);
+		const harness = await Harness.open(await openNodeSqliteStorage(join(dir, "store.sqlite")), { models, registry, now: () => 1000, onWake() {} }, context);
+		const states: MainState[] = [];
+		const reporter = createMainStatusReporter({ async send(state) { states.push(state); return true; }, async release() {} }, "agents");
+		t.after(async () => { release.resolve(); await reporter.close(); await harness.close(context); rmSync(dir, { recursive: true, force: true }); });
+		const root = await harness.root(context);
+		await root.configure({ model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, extensions: [extension] }, context);
+		await reporter.watch({ harness, root, context } as unknown as AppRuntime); await flush();
+		const executing = Promise.withResolvers<TaskGraph>(), dormant = Promise.withResolvers<TaskGraph>();
+		const observation = await harness.observeTaskGraph({
+			advance(call) {
+				if (call.kind !== "value") return;
+				const nodes = Object.values(call.value.tasks);
+				if (!nodes.some((node) => node.kind === "pi.tool" && node.state.status === "completing")
+					|| !nodes.some((node) => node.kind === "test.delegated" && node.state.status === "sleeping")) return;
+				if (nodes.some((node) => node.kind === "test.worker" && node.state.status === "running")) executing.resolve(call.value);
+				if (!nodes.some((node) => node.kind === "test.worker")) dormant.resolve(call.value);
+			}, end() {},
+		}, context);
+		t.after(() => observation.detach());
+		harness.resume(); const submission = await root.submit({ type: "input", content: "delegate" }, context);
+		if (ownership !== "none") {
+			await entered.promise; const graph = await executing.promise; await flush();
+			const nodes = Object.values(graph.tasks), generation = nodes.find((node) => node.kind === "pi.generation")!;
+			const tool = nodes.find((node) => node.kind === "pi.tool")!, holder = nodes.find((node) => node.kind === "test.delegated")!;
+			const child = nodes.find((node) => node.kind === "test.worker")!;
+			assert.deepEqual(generation.state.status === "waiting" && generation.state.on, [tool.id]);
+			assert.equal(tool.owner, generation.id); assert.equal(tool.state.status === "completing" && tool.state.outcome, "completed");
+			assert.equal(holder.owner, tool.id); assert.equal(holder.state.status === "sleeping" && holder.state.until, 61_000);
+			if (ownership === "conversation") { assert.equal(child.owner, undefined); assert.ok(holder.conversations.includes(child.conversationId)); }
+			else assert.equal(child.owner, holder.id);
+			assert.equal(child.state.status, "running"); assert.equal(child.background, false);
+			assert.equal((await submission.status(context)).status, "placed");
+			assert.equal(agentGraphState(graph), "working", "sleeping ancestor must not hide an executing ordinary descendant");
+			assert.deepEqual(states, ["idle", "working"], "no false idle while the worker's gate remains held");
+			release.resolve(); await harness.waitForTask(child.id, context);
+		}
+		const asleep = await dormant.promise; await flush();
+		assert.equal(agentGraphState(asleep), "idle", "sleeping holder without executing descendants is genuinely dormant");
+		assert.deepEqual(states, ["idle", "working", "idle"]);
+		assert.equal((await submission.status(context)).status, "placed", "Main placement alone is not executable work");
+		await harness.abortTask(Object.values(asleep.tasks).find((node) => node.kind === "test.delegated")!.id, context);
+		await submission.wait(context); await flush(); assert.equal(states.at(-1), "idle");
+	});
+}

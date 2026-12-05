@@ -29,7 +29,7 @@ test("Core policy counts executable agent work, not job links, sleeping reminder
 	assert.equal(agentGraphState(graph(waiting, cycle)), "idle");
 });
 
-test("ownership traversal is snapshot-local, ordinary, cycle-safe and respects non-executable boundaries", () => {
+test("ownership traversal is snapshot-local, ordinary, cycle-safe and separates self activity from descendant scheduling", () => {
 	const holder = node(1, "pi.tool", "completing", "", { conversations: [10] });
 	const child = node(2, "test.delegated", "running", "run", { owner: 1 });
 	assert.equal(agentGraphState(graph(holder, child)), "working");
@@ -41,18 +41,34 @@ test("ownership traversal is snapshot-local, ordinary, cycle-safe and respects n
 	}
 	assert.equal(agentGraphState(graph(holder, node(3, "durable-chat.reminder", "pending", "sleep", { background: true, conversationId: 10 }))), "idle");
 	for (const extra of [
-		{ blocked: "missing_task" }, { abortRequested: true },
-		{ state: { status: "sleeping", phase: "retry", until: 61_000 } },
+		{ abortRequested: true },
 		{ state: { status: "terminal", outcome: { status: "completed" } } },
+		...(["failed", "aborted", "faulted", "orphaned"] as const).map((outcome) => ({ state: { status: "completing", outcome } })),
 	]) {
 		assert.equal(agentGraphState(graph(holder, { ...child, ...extra } as typeof child)), "idle");
-		assert.equal(agentGraphState(graph({ ...holder, ...extra } as typeof holder, child)), "idle", "excluded ancestors cannot expose delegated work");
+		assert.equal(agentGraphState(graph({ ...holder, ...extra } as typeof holder, child)), "idle", "cancellation intent cascades; terminal owners are not live holders");
 	}
 	const middle = node(2, "test.delegated", "completing", "", { owner: 1, conversations: [20] });
 	assert.equal(agentGraphState(graph(holder, middle, node(3, "test.delegated", "running", "run", { conversationId: 20 }))), "working", "multi-level ownership includes owned conversations");
 	assert.equal(agentGraphState(graph({ ...holder, owner: 2 }, middle)), "idle", "ownership cycles terminate without making holders busy");
+	for (const status of ["pending", "waiting", "sleeping", "completing"]) {
+		const held = node(2, "test.delegated", status, "retry", {
+			owner: 1, conversations: [20], blocked: status === "completing" ? undefined : "missing_task",
+		});
+		assert.equal(agentGraphState(graph(holder, held)), "idle", "blocked/sleeping/held invocation alone is not activity");
+		for (const ownership of [{ owner: 2 }, { conversationId: 20 }]) {
+			const worker = node(3, "test.worker", "running", "run", ownership);
+			assert.equal(agentGraphState(graph(holder, held, worker)), "working", "blocking/sleeping a holder does not block its descendants");
+			assert.equal(agentGraphState(graph(holder, held, { ...worker, background: true })), "idle", "ordinary traversal stops at background work");
+			assert.equal(agentGraphState(graph(holder, { ...held, background: true }, worker)), "idle", "background holder is a boundary too");
+		}
+		assert.equal(agentGraphState(graph(holder, held, node(3, "test.worker", "running", "run", { owner: 99, conversationId: 20 }))), "idle", "transcript membership cannot bypass a stale owner");
+		assert.equal(agentGraphState(graph({ ...holder, owner: 2 }, held)), "idle", "inactive ownership cycles terminate");
+	}
 	const sleep = node(2, "test.delegated", "sleeping", "retry", { owner: 1, conversations: [20] });
-	assert.equal(agentGraphState(graph(holder, sleep, node(3, "test.delegated", "running", "run", { conversationId: 20 }))), "idle", "sleeping branches stay excluded");
+	assert.equal(agentGraphState(graph(holder, sleep)), "idle", "genuine future sleep alone stays idle");
+	assert.equal(agentGraphState(graph(holder, sleep, node(3, "test.worker", "running", "run", { owner: 2 }))), "working");
+	assert.equal(agentGraphState(graph(holder, sleep, node(3, "test.worker", "running", "run", { conversationId: 20 }))), "working", "sleeping ancestors cannot hide owned conversation work");
 });
 
 test("one graph observer aggregates Main plus multiple jobs without idle on Main's reply or a job transition", async () => {

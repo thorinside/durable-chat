@@ -2,7 +2,7 @@ import type { Observer, TaskGraph, TaskGraphNode } from "@earendil-works/pi-dura
 import type { AppRuntime } from "../../src/harness.ts";
 
 export function node(id: number, kind = "pi.generation", status = "running", phase = "request", extra = {}): TaskGraphNode {
-	return { id, kind, conversationId: id, background: false, abortRequested: false, conversations: [], state: { status, phase, ...(status === "waiting" ? { on: [], policy: "allSettled" } : {}) }, ...extra } as unknown as TaskGraphNode;
+	return { id, kind, conversationId: id, background: false, abortRequested: false, conversations: [], state: { status, phase, ...(status === "waiting" ? { on: [], policy: "allSettled" } : {}), ...(status === "completing" ? { outcome: "completed" } : {}) }, ...extra } as unknown as TaskGraphNode;
 }
 export const graph = (...nodes: TaskGraphNode[]): TaskGraph => ({ tasks: Object.fromEntries(nodes.map((node) => [String(node.id), node])) });
 export const agentView = (main = false, jobs = false) => graph(...(main ? [node(1)] : []), ...(jobs ? [node(2)] : []));
