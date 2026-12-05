@@ -1,3 +1,5 @@
+import type { Writable } from "node:stream";
+
 /** Seal durable admission FIRST, then close owned transports that running invocations may be awaiting.
  * SDK 1.5 Harness.close signals/joins invocations and stores pending checkpoints, not abort outcomes.
  * Waiting for that join before closing MCP/codemode can deadlock on an uncancellable tool request.
@@ -14,13 +16,27 @@ export async function closeRuntimeResources(resources: {
 	if (failed?.status === "rejected") throw failed.reason;
 }
 
+export type ProjectHostLifecycleEvent = { state: "stopping"; reason: "signal" | "shutdownDeadlineExceeded"; signal?: string };
+/** Best-effort diagnostic stream ONLY. Catch both synchronous write errors and asynchronous EPIPE;
+ * neither may interrupt the dedicated host's cleanup. Does not suppress record/publication failures.
+ */
+export function projectHostDiagnosticWriter(stream: Writable, context: { launchId: string; pid: number }) {
+	let unavailable = false;
+	stream.on("error", () => { unavailable = true; });
+	return (event: ProjectHostLifecycleEvent) => {
+		if (unavailable) return;
+		try { stream.write(`${JSON.stringify({ type: "projectHostLifecycle", ...context, ...event })}\n`); }
+		catch { unavailable = true; }
+	};
+}
+
 export const PROJECT_SHUTDOWN_GRACE_MS = 5_000;
 /** Dedicated receipt-host process ONLY. No liveness probe calls this; deadline starts on an explicit signal.
  * Force-exit is crash recovery after graceful SDK close stalls, never a fabricated task outcome or receipt.
  */
 export function projectHostShutdown(options: {
 	stop: () => void; close: () => Promise<void>;
-	exit: (code: number) => void; report: (event: { state: "stopping"; reason: "signal" | "shutdownDeadlineExceeded"; signal?: string }) => void;
+	exit: (code: number) => void; report: (event: ProjectHostLifecycleEvent) => void;
 	graceMs?: number;
 }) {
 	let closing: Promise<void> | undefined, deadline: ReturnType<typeof setTimeout> | undefined;

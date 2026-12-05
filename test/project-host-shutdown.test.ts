@@ -1,9 +1,10 @@
 import { test } from "node:test";
+import { Writable } from "node:stream";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
-import { closeRuntimeResources, projectHostShutdown } from "../src/project-host-shutdown.ts";
+import { closeRuntimeResources, projectHostDiagnosticWriter, projectHostShutdown } from "../src/project-host-shutdown.ts";
 
 test("seal SDK before closing owned transports; MCP closure unblocks the join without durable abort", async () => {
 	const order: string[] = []; let unblock!: () => void;
@@ -29,4 +30,15 @@ process.on('SIGTERM',()=>{s.request('SIGTERM');${hung ? "" : "void s.finish();"}
 		assert.deepEqual(await exited, [hung ? 1 : 0, null]); assert.match(output, /STOP/);
 		assert.equal(output.includes('"reason":"shutdownDeadlineExceeded"'), hung);
 	} finally { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
+});
+
+for (const mode of ["synchronous", "asynchronous"] as const) test(`lifecycle diagnostics tolerate ${mode} stream errors without disabling shutdown`, async () => {
+	const stream = new Writable({ write(_data, _encoding, callback) { callback(new Error("synthetic private diagnostic error")); } });
+	if (mode === "synchronous") stream.write = () => { throw new Error("synthetic synchronous write failure"); };
+	const report = projectHostDiagnosticWriter(stream, { launchId: "owned-fixture", pid: 1 });
+	const closed = mode === "asynchronous" ? new Promise<void>(resolve => stream.once("close", resolve)) : Promise.resolve();
+	let stopped = 0, cleaned = 0;
+	const shutdown = projectHostShutdown({ report, stop: () => { stopped++; }, close: async () => { cleaned++; }, exit: code => assert.equal(code, 0) });
+	shutdown.request("SIGTERM"); await closed; await shutdown.finish();
+	assert.equal(stopped, 1); assert.equal(cleaned, 1);
 });

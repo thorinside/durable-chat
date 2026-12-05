@@ -1,4 +1,4 @@
-import { projectHostShutdown } from "./project-host-shutdown.ts";
+import { projectHostDiagnosticWriter, projectHostShutdown } from "./project-host-shutdown.ts";
 import { openRuntime } from "./harness.ts";
 import { resolveConfig } from "./config.ts";
 import { readMcpServers } from "./mcp.ts";
@@ -64,6 +64,7 @@ function configuredAuthVariables(storePath: string, cwd: string, base: NodeJS.Pr
 }
 /** Fixed receipt entry point for tmux direct argv; never a shell command or arbitrary cwd/store selector. */
 export async function hostProject(id: string): Promise<void> {
+	const report = projectHostDiagnosticWriter(process.stderr, { launchId: id, pid: process.pid });
 	const receipt = verifyProjectHostReceipt(id);
 	const original = { ...process.env };
 	const reporting = projectHerdrEnvironment(original);
@@ -85,7 +86,7 @@ export async function hostProject(id: string): Promise<void> {
 			try { await runtime.close(); } finally { await reporter?.close(); }
 		},
 		exit: (code) => process.exit(code),
-		report: (event) => process.stderr.write(`${JSON.stringify({ type: "projectHostLifecycle", launchId: id, pid: process.pid, ...event })}\n`),
+		report,
 	});
 	const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 	const handlers = signals.map((name) => () => shutdown.request(name));
