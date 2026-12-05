@@ -11,7 +11,7 @@ Built on `@earendil-works/pi-durable` 1.5.2 (SQLite storage), `pi-ai`, `pi-schem
 
 Maintainer overview: [docs/HANDOFF.md](docs/HANDOFF.md).
 Release process: [docs/RELEASING.md](docs/RELEASING.md).
-1.1.0 release notes: [docs/releases/1.1.0.md](docs/releases/1.1.0.md).
+1.2.0 release notes: [docs/releases/1.2.0.md](docs/releases/1.2.0.md).
 
 ## Install and run
 
