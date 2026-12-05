@@ -1,5 +1,7 @@
 import { projectHostDiagnosticWriter, projectHostShutdown, projectHostSignals } from "./project-host-shutdown.ts";
-import { openRuntime } from "./harness.ts";
+import { openRuntime, type AppRuntime } from "./harness.ts";
+import type { InteractiveExit } from "./reboot.ts";
+import type { RuntimeNotice } from "./models.ts";
 import { resolveConfig } from "./config.ts";
 import { readMcpServers } from "./mcp.ts";
 import { followJobs } from "./watch.ts";
@@ -106,11 +108,32 @@ async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>):
 				cwd: receipt.cwd, storePath: receipt.storePath, physicalKey: receipt.physicalKey, storeIdentity: storeIdentity(runtime.storePath), acpEndpoint: ownerAddress(runtime.storePath),
 				...(reporting ? { paneId: reporting.HERDR_PANE_ID, serverSocket: reporting.HERDR_SOCKET_PATH, serverLocation: dirname(reporting.HERDR_SOCKET_PATH!) } : {}) });
 		} catch { process.stderr.write("Launch host metadata could not be recorded.\n"); }
-		// This is the existing graph-follow owner path, with no input or prompt admission.
-		// The signal handler closes/checkpoints the runtime, causing the graph to settle/close.
-		await followJobs(runtime, { follow: true, signal: done.signal });
+		// In a terminal (a Herdr pane) the hosted Main is the project's ordinary chat. Without one, keep the
+		// graph-follow owner path, with no input or prompt admission. Either way the signal handler
+		// closes/checkpoints the runtime, causing the graph to settle/close.
+		if (hostPresentation(process.stdin, process.stdout) === "chat") await hostedChat(runtime, done.signal);
+		else await followJobs(runtime, { follow: true, signal: done.signal });
 	} finally {
 		await finishShutdown();
 	}
 }
 export { loadProjectReceipt };
+
+export function hostPresentation(stdin: { isTTY?: boolean }, stdout: { isTTY?: boolean }): "chat" | "jobs" {
+	return stdin.isTTY === true && stdout.isTTY === true ? "chat" : "jobs";
+}
+export const HOSTED_RUNTIME_LOCKED = "Not available in a Substrate-hosted Main: it would replace the runtime Substrate launched. Quit, then relaunch from Substrate to change it.";
+type StartChat = (runtime: AppRuntime, notice: RuntimeNotice | undefined, options: { signal: AbortSignal }) => Promise<InteractiveExit>;
+/** The normal dchat TUI on the hosted runtime. Quit ends the host, exactly as quitting dchat ends Main.
+ * Reboot, rollback and model/provider switches would close and reopen the runtime, replacing the owner
+ * identity the launch reported ready, so they are declined in place and the chat continues.
+ */
+export async function hostedChat(runtime: AppRuntime, signal: AbortSignal, start?: StartChat): Promise<void> {
+	const open = start ?? (await import("./tui/main.ts")).runTui;
+	let notice: RuntimeNotice | undefined;
+	while (!signal.aborted) {
+		const exit = await open(runtime, notice, { signal });
+		if (exit === "quit") return;
+		notice = { text: HOSTED_RUNTIME_LOCKED, error: true };
+	}
+}
