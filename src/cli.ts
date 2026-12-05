@@ -32,6 +32,7 @@ import { PROJECT_HELPER_VERSION, PROJECT_TARGET_VALIDATION_VERSION, errorResult,
 import { loadProjectReceipt, prepareProjectTarget } from "./project-state.ts";
 import { hostProject } from "./project-host.ts";
 import { inspectProjectTargetForLaunch } from "./project-target.ts";
+import { recoverProjectStore } from "./project-recover.ts";
 
 const OPTIONS = {
 	store: { type: "string" as const },
@@ -41,6 +42,7 @@ const OPTIONS = {
 	endpoint: { type: "string" as const },
 	"sessions-dir": { type: "string" as const },
 	"launch-id": { type: "string" as const },
+	"expected-identity": { type: "string" as const },
 	force: { type: "boolean" as const, default: false },
 	local: { type: "boolean" as const, default: false },
 	plain: { type: "boolean" as const, default: false },
@@ -320,6 +322,11 @@ async function main(): Promise<void> {
 	const command = positionals[0];
 	if (command === "project") {
 		try {
+			if (positionals.length === 2 && positionals[1] === "recover") {
+				if (Object.entries(values).some(([key, value]) => !["launch-id", "store", "expected-identity"].includes(key) && value !== undefined && value !== false) || (values["launch-id"] !== undefined) === (values.store !== undefined) || (values["expected-identity"] !== undefined && values.store === undefined)) launchError("projectLaunchInvalid");
+				process.stdout.write(`${JSON.stringify(recoverProjectStore(values["launch-id"] !== undefined ? { launchId: values["launch-id"] } : { storePath: values.store!, expectedIdentity: values["expected-identity"] }))}\n`);
+				return;
+			}
 			if (positionals.length !== 2 || Object.entries(values).some(([key, value]) => key !== "launch-id" && value !== undefined && value !== false)) launchError("projectLaunchInvalid");
 			const sub = positionals[1];
 			if ((sub === "host" || sub === "receipt") !== (values["launch-id"] !== undefined)) launchError("projectLaunchInvalid");
