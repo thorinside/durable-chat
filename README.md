@@ -220,6 +220,12 @@ Detailed finite transport diagnostics stay with that producer, not in this journ
 producer's diagnostic responsibility; no local row does **not** mean no failure
 or safe retry. Older helpers need not support this optional interface; callers
 must negotiate it without a fallback spawn. Runner integration is separate.
+The separately negotiated `project journal-describe` command can initialize and
+bind the metadata registry during successful producer startup; the protected
+existing-only direct append contract is explained in
+[the journal append guide](docs/project-journal-append.md), with exact codecs,
+fixed schemas and SQL owned by the referenced source. It never imports helper
+code into a runner or turns journal availability into authority.
 No recovery or automatic retry command is provided by this metadata surface.
 
 ## Herdr pane status

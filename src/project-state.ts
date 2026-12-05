@@ -1,6 +1,7 @@
+import { projectJournalDirectory as projectRegistryDirectory } from "./project-journal-contract.ts";
 import { chmodSync, copyFileSync, closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { localConfigPath, setConfigValue } from "./config.ts";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parse as parseYaml } from "yaml";
@@ -17,7 +18,7 @@ import { ProjectBinding, writeProjectSeed, type PortableContext } from "./projec
 
 export type ProjectStoreOptions = { registryDir?: string };
 type StoredReceipt = LaunchReceipt & { stagingPath?: string; storeIdentity?: string };
-export const projectRegistryDirectory = (): string => join(homedir(), ".local/share/durable-chat/project-launch");
+export { projectRegistryDirectory };
 const within = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || (rel !== ".." && !rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) && !isAbsolute(rel)); };
 export const storeIdentity = (path: string): string => { const s = statSync(path); return `${s.dev}:${s.ino}:${s.birthtimeMs}`; };
 export const mainIdForStore = (path: string): string => { const s = statSync(path); return `main:${digestText(`${realpathSync(path)}:${s.ino}:${s.birthtimeMs}`).slice(0, 32)}`; };

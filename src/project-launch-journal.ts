@@ -3,56 +3,22 @@ import { closeSync, lstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
-import { projectRegistryDirectory, type ProjectStoreOptions } from "./project-state.ts";
-import { canonical, digest, errorResult, HEX, isProjectLaunchCode, keys, launchError, object, parseCheckpoint, parseCreator, parseSource, parseStoreIdentity, parseTarget, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
+import { appendJournalEvent, initializeJournalSchema } from "./project-journal-append.ts";
+import { projectJournalDirectory as projectRegistryDirectory, parseJournalEvent, metadataPath, metadataTime, type LaunchJournalEvent, type JournalStoreOptions as ProjectStoreOptions } from "./project-journal-contract.ts";
+export { JOURNAL_PROTOCOL, parseJournalEvent, metadataPath, metadataTime, type LaunchJournalEvent, type JournalPaths } from "./project-journal-contract.ts";
+import { canonical, digest, errorResult, HEX, keys, launchError, object, parseCheckpoint, parseCreator, parseSource, parseStoreIdentity, parseTarget, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
 
-export const JOURNAL_PROTOCOL = { version: 1, projectJournal: 1 } as const;
-const STAGES = ["protocol", "inspect", "prepare", "host", "reconcile", "observe"] as const;
-const OUTCOMES = ["started", "succeeded", "failed", "unknown"] as const;
-const PATHS = ["cwd", "storePath", "acpEndpoint", "serverLocation", "serverSocket"] as const;
-export type JournalPaths = Partial<Record<typeof PATHS[number], string>>;
-export type LaunchJournalEvent = {
-	version: 1; eventId: string; launchId: string; requestId?: string; projectId?: string; checkoutId?: string; commandId?: string; inspectionRef?: string;
-	stage: typeof STAGES[number]; outcome: typeof OUTCOMES[number]; at: number; errorCode?: ProjectLaunchCode; paths?: JournalPaths;
-};
 export type HostObservation = {
 	version: 1; launchId: string; mainId: string; runtimeId: string; hostPid: number; observedAt: number;
 	cwd: string; storePath: string; physicalKey: string; storeIdentity: string; acpEndpoint: string;
 	paneId?: string; serverLocation?: string; serverSocket?: string;
 };
-export function metadataPath(value: unknown): string {
-	if (typeof value !== "string" || value.length > 4096 || !isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value)) return launchError("projectLaunchInvalid");
-	return value;
-}
-function time(value: unknown): number {
-	if (!Number.isSafeInteger(value) || Number(value) < 1) return launchError("projectLaunchInvalid");
-	return Number(value);
-}
-export function parseJournalEvent(value: unknown): LaunchJournalEvent {
-	const v = object(value);
-	keys(v, ["version", "eventId", "launchId", "requestId", "projectId", "checkoutId", "stage", "outcome", "at", "errorCode", "paths", "commandId", "inspectionRef"]);
-	if (v.version !== 1 || !STAGES.includes(v.stage as never) || !OUTCOMES.includes(v.outcome as never) || (v.errorCode !== undefined && !isProjectLaunchCode(v.errorCode))) return launchError("projectLaunchInvalid");
-	const paths: JournalPaths = {};
-	if (v.paths !== undefined) {
-		const p = object(v.paths); keys(p, PATHS);
-		for (const name of PATHS) if (p[name] !== undefined) paths[name] = metadataPath(p[name]);
-	}
-	return { version: 1, eventId: uuid(v.eventId), launchId: uuid(v.launchId),
-		...(v.requestId === undefined ? {} : { requestId: uuid(v.requestId) }),
-		...(v.projectId === undefined ? {} : { projectId: uuid(v.projectId) }),
-		...(v.checkoutId === undefined ? {} : { checkoutId: uuid(v.checkoutId) }),
-		...(v.commandId === undefined ? {} : { commandId: uuid(v.commandId) }),
-		...(v.inspectionRef === undefined ? {} : { inspectionRef: uuid(v.inspectionRef) }),
-		stage: v.stage as LaunchJournalEvent["stage"], outcome: v.outcome as LaunchJournalEvent["outcome"], at: time(v.at),
-		...(v.errorCode === undefined ? {} : { errorCode: v.errorCode as ProjectLaunchCode }),
-		...(v.paths === undefined ? {} : { paths }) };
-}
 function parseHost(value: unknown): HostObservation {
 	const v = object(value);
 	keys(v, ["version", "launchId", "mainId", "runtimeId", "hostPid", "observedAt", "cwd", "storePath", "physicalKey", "storeIdentity", "acpEndpoint", "paneId", "serverLocation", "serverSocket"]);
 	const source = parseSource({ mainId: v.mainId, runtimeId: v.runtimeId }), storeIdentity = parseStoreIdentity(v.storeIdentity);
 	if (v.version !== 1 || !Number.isSafeInteger(v.hostPid) || Number(v.hostPid) < 1 || typeof v.physicalKey !== "string" || !/^[0-9a-f]{64}$/.test(v.physicalKey) || (v.paneId !== undefined && (typeof v.paneId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/.test(v.paneId)))) return launchError("projectLaunchInvalid");
-	return { version: 1, launchId: uuid(v.launchId), ...source, hostPid: Number(v.hostPid), observedAt: time(v.observedAt),
+	return { version: 1, launchId: uuid(v.launchId), ...source, hostPid: Number(v.hostPid), observedAt: metadataTime(v.observedAt),
 		cwd: metadataPath(v.cwd), storePath: metadataPath(v.storePath), acpEndpoint: metadataPath(v.acpEndpoint), physicalKey: v.physicalKey, storeIdentity,
 		...(v.paneId === undefined ? {} : { paneId: v.paneId as string }),
 		...(v.serverLocation === undefined ? {} : { serverLocation: metadataPath(v.serverLocation) }),
@@ -83,28 +49,30 @@ function registry(options: ProjectStoreOptions, write: boolean): DatabaseSync | 
 		const after = lstatSync(path);
 		if (before.dev !== after.dev || before.ino !== after.ino) return launchError("projectLaunchStateUnsafe");
 		db.exec("PRAGMA busy_timeout=0");
-		if (write) db.exec("CREATE TABLE IF NOT EXISTS launch_journal (eventId TEXT PRIMARY KEY, launchId TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS launch_hosts (runtimeId TEXT PRIMARY KEY, launchId TEXT NOT NULL, observedAt INTEGER NOT NULL, data TEXT NOT NULL)");
+		if (write) initializeJournalSchema(db);
 		return db;
 	} catch (error) { db.close(); throw error; }
 }
-function append(table: "launch_journal" | "launch_hosts", idColumn: "eventId" | "runtimeId", atColumn: "at" | "observedAt", value: LaunchJournalEvent | HostObservation, options: ProjectStoreOptions): void {
+function append(table: "launch_journal" | "launch_hosts", value: LaunchJournalEvent | HostObservation, options: ProjectStoreOptions): void {
 	const db = registry(options, true)!;
 	try {
 		db.exec("BEGIN IMMEDIATE");
-		const id = idColumn === "eventId" ? (value as LaunchJournalEvent).eventId : (value as HostObservation).runtimeId;
-		const previous = db.prepare(`SELECT data FROM ${table} WHERE ${idColumn}=?`).get(id) as { data: string } | undefined;
-		const data = canonical(value);
-		if (previous) { if (previous.data !== data) return launchError("projectLaunchConflict"); }
-		else db.prepare(`INSERT INTO ${table} (${idColumn},launchId,${atColumn},data) VALUES (?,?,?,?)`).run(id, value.launchId, atColumn === "at" ? (value as LaunchJournalEvent).at : (value as HostObservation).observedAt, data);
+		if (table === "launch_journal") appendJournalEvent(db, value as LaunchJournalEvent);
+		else {
+			const host = value as HostObservation, data = canonical(host);
+			const previous = db.prepare("SELECT data FROM launch_hosts WHERE runtimeId=?").get(host.runtimeId) as { data: string } | undefined;
+			if (previous) { if (previous.data !== data) return launchError("projectLaunchConflict"); }
+			else db.prepare("INSERT INTO launch_hosts (runtimeId,launchId,observedAt,data) VALUES (?,?,?,?)").run(host.runtimeId, host.launchId, host.observedAt, data);
+		}
 		db.exec("COMMIT");
 	} finally { db.close(); }
 }
 export function recordLaunchJournal(raw: unknown, options: ProjectStoreOptions = {}): void {
-	append("launch_journal", "eventId", "at", parseJournalEvent(raw), options);
+	append("launch_journal", parseJournalEvent(raw), options);
 }
 /** Internal host producer seam; never accepted through project journal's external event schema. */
 export function recordHostObservation(raw: HostObservation, options: ProjectStoreOptions = {}): void {
-	append("launch_hosts", "runtimeId", "observedAt", parseHost(raw), options);
+	append("launch_hosts", parseHost(raw), options);
 }
 export function readLaunchMetadata(options: ProjectStoreOptions = {}): { receipts: unknown[]; events: LaunchJournalEvent[]; hosts: HostObservation[] } {
 	const empty = { receipts: [], events: [], hosts: [] }, db = registry(options, false);

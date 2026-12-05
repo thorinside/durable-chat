@@ -34,6 +34,7 @@ import { hostProject } from "./project-host.ts";
 import { inspectProjectTargetForLaunch } from "./project-target.ts";
 import { JOURNAL_PROTOCOL, journalLaunchAttempt, recordLaunchJournal } from "./project-launch-journal.ts";
 import { listProjectLaunches } from "./project-launch-list.ts";
+import { describeLaunchJournal } from "./project-journal-append.ts";
 
 const OPTIONS = {
 	store: { type: "string" as const },
@@ -335,6 +336,7 @@ async function main(): Promise<void> {
 			if (positionals.length !== 2 || Object.entries(values).some(([key, value]) => key !== "launch-id" && value !== undefined && value !== false)) launchError("projectLaunchInvalid");
 			const sub = positionals[1];
 			if ((sub === "host" || sub === "receipt") !== (values["launch-id"] !== undefined)) launchError("projectLaunchInvalid");
+			if (sub === "journal-describe") { process.stdout.write(`${JSON.stringify(describeLaunchJournal())}\n`); return; }
 			if (sub === "journal-protocol") { process.stdout.write(`${JSON.stringify(JOURNAL_PROTOCOL)}\n`); return; }
 			if (sub === "protocol") { process.stdout.write(`${JSON.stringify({ version: PROJECT_HELPER_VERSION, projectLaunch: 1, projectTargetValidation: PROJECT_TARGET_VALIDATION_VERSION, sourceProof: "ownerIntent", host: "receipt" })}\n`); return; }
 			if (sub === "host") { await hostProject(values["launch-id"]!); return; }

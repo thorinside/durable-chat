@@ -249,7 +249,7 @@ export function printHelp(command: "main" | "jobs" = "main"): void {
 	line("durable-chat acp list           running Mains as JSON, each with its --endpoint");
 	line("durable-chat launches list [--limit N] [--offset N]  owner-local launch metadata and current liveness (JSON)");
 	line("durable-chat project protocol|inspect|prepare|receipt|host  trusted runner helpers; receipt/host require --launch-id");
-	line("durable-chat project journal-protocol|journal  optional negotiated metadata journal (not launch authority)");
+	line("durable-chat project journal-protocol|journal-describe|journal  optional metadata journal; describe initializes metadata only");
 	line("durable-chat acp serve          foreground stdio ACP host; isolated new/load sessions, no TUI");
 	line("  --sessions-dir <directory>    ACP-only registry/stores (default: $XDG_DATA_HOME/durable-chat/acp or ~/.local/share/durable-chat/acp)");
 	line("  --config <file> --provider <name> --model <id> select existing agent configuration/auth");
