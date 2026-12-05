@@ -29,6 +29,32 @@ test("Core policy counts executable agent work, not job links, sleeping reminder
 	assert.equal(agentGraphState(graph(waiting, cycle)), "idle");
 });
 
+test("ownership traversal is snapshot-local, ordinary, cycle-safe and respects non-executable boundaries", () => {
+	const holder = node(1, "pi.tool", "completing", "", { conversations: [10] });
+	const child = node(2, "test.delegated", "running", "run", { owner: 1 });
+	assert.equal(agentGraphState(graph(holder, child)), "working");
+	assert.equal(agentGraphState(graph(holder)), "idle", "holder alone is not work");
+	assert.equal(agentGraphState(graph(child)), "idle", "absent owner is not a root or cached from the previous graph");
+	assert.equal(agentGraphState(graph(holder, node(3, "test.delegated", "running", "run", { conversationId: 10 }))), "working");
+	for (const extra of [{ background: true }, { owner: 99 }]) {
+		assert.equal(agentGraphState(graph(holder, node(3, "test.delegated", "running", "run", { conversationId: 10, ...extra }))), "idle", "conversation membership alone must not cross another owner/background boundary");
+	}
+	assert.equal(agentGraphState(graph(holder, node(3, "durable-chat.reminder", "pending", "sleep", { background: true, conversationId: 10 }))), "idle");
+	for (const extra of [
+		{ blocked: "missing_task" }, { abortRequested: true },
+		{ state: { status: "sleeping", phase: "retry", until: 61_000 } },
+		{ state: { status: "terminal", outcome: { status: "completed" } } },
+	]) {
+		assert.equal(agentGraphState(graph(holder, { ...child, ...extra } as typeof child)), "idle");
+		assert.equal(agentGraphState(graph({ ...holder, ...extra } as typeof holder, child)), "idle", "excluded ancestors cannot expose delegated work");
+	}
+	const middle = node(2, "test.delegated", "completing", "", { owner: 1, conversations: [20] });
+	assert.equal(agentGraphState(graph(holder, middle, node(3, "test.delegated", "running", "run", { conversationId: 20 }))), "working", "multi-level ownership includes owned conversations");
+	assert.equal(agentGraphState(graph({ ...holder, owner: 2 }, middle)), "idle", "ownership cycles terminate without making holders busy");
+	const sleep = node(2, "test.delegated", "sleeping", "retry", { owner: 1, conversations: [20] });
+	assert.equal(agentGraphState(graph(holder, sleep, node(3, "test.delegated", "running", "run", { conversationId: 20 }))), "idle", "sleeping branches stay excluded");
+});
+
 test("one graph observer aggregates Main plus multiple jobs without idle on Main's reply or a job transition", async () => {
 	const sent: MainState[] = [];
 	const reporter = createMainStatusReporter({ async send(state) { sent.push(state); return true; }, async release() {} }, "agents");

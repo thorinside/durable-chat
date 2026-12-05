@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { createRegistry, defineExtension, defineTool, Harness, type TaskGraph } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, defineTask, defineTool, Harness, type TaskGraph } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
@@ -15,6 +15,7 @@ import { ReminderTools, createReminderInCommit } from "../src/reminders.ts";
 import { createMainStatusReporter, type MainState } from "../src/main-status.ts";
 import type { AppRuntime } from "../src/harness.ts";
 import { flush } from "./fixtures/main-status.ts";
+import { agentGraphState } from "../src/agent-status.ts";
 
 async function fixture(t: TestContext) {
 	const dir = mkdtempSync(join(tmpdir(), "dchat-core-jobs-"));
@@ -159,3 +160,77 @@ test("a live job awaiting a future deferred poll is idle across reopen, despite 
 	assert.equal((await session.harness.waitForTask(started.taskId, context)).state.outcome.status, "aborted");
 	await flush(); assert.deepEqual(session.states, ["idle"]); await session.close();
 });
+
+// Regression: pi-durable holds a returned native tool as COMPLETING until its
+// ordinary owned work drains, although the generation waits only on that tool.
+for (const viaConversation of [false, true]) {
+	test(`real completing tool traverses ${viaConversation ? "task-owned conversation" : "task-owned child"} work, but not its future sleep`, { timeout: 15_000 }, async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "dchat-core-owned-"));
+		const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+		const delegated = defineTask({
+			name: "test.delegated", version: 1, initial: () => ({ phase: "run" }),
+			phases: {
+				run: async (_task, runtime, ctx) => {
+					entered.resolve(); await release.promise;
+					await runtime.sleepUntil(61_000, { phase: "finish" }, ctx);
+				},
+				finish: async (_task, runtime, ctx) => {
+					await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), ctx);
+				},
+			},
+		});
+		const extension = defineExtension({ name: "test.delegation", tasks: [delegated], tools: [defineTool({
+			name: "delegate", description: "Admit owned durable work and return.", parameters: obj({}), replay: "safe",
+			execute: async (_args, api, ctx) => {
+				if (viaConversation) {
+					await api.commit(async (tx) => {
+						const conversation = await tx.createConversation({ ownership: { kind: "task", taskId: api.taskId } });
+						await tx.createTask(delegated, {}, { ownership: { kind: "conversation" }, conversationId: conversation.id });
+					}, ctx);
+				} else {
+					await api.createTask(delegated, {}, { ownership: { kind: "task", taskId: api.taskId } }, ctx);
+				}
+				return { output: [{ type: "text", text: "Admitted." }] };
+			},
+		})] });
+		const faux = fauxProvider();
+		faux.setResponses([fauxAssistantMessage(fauxToolCall("delegate", {}), { stopReason: "toolUse" }), fauxAssistantMessage("Done.")]);
+		const models = createModels(); models.setProvider(faux.provider);
+		const registry = createRegistry(); registry.install(extension);
+		const harness = await Harness.open(await openNodeSqliteStorage(join(dir, "store.sqlite")), { models, registry, now: () => 1000, onWake() {} }, context);
+		const reporterStates: MainState[] = [];
+		const reporter = createMainStatusReporter({ async send(state) { reporterStates.push(state); return true; }, async release() {} }, "agents");
+		t.after(async () => { release.resolve(); await reporter.close(); await harness.close(context); rmSync(dir, { recursive: true, force: true }); });
+		const root = await harness.root(context);
+		await root.configure({ model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, extensions: [extension] }, context);
+		await reporter.watch({ harness, root, context } as unknown as AppRuntime); await flush();
+		const running = Promise.withResolvers<TaskGraph>(), sleeping = Promise.withResolvers<TaskGraph>();
+		const observation = await harness.observeTaskGraph({
+			advance(call) {
+				if (call.kind !== "value") return;
+				const nodes = Object.values(call.value.tasks);
+				if (!nodes.some((node) => node.kind === "pi.tool" && node.state.status === "completing")) return;
+				if (nodes.some((node) => node.kind === "test.delegated" && node.state.status === "running")) running.resolve(call.value);
+				if (nodes.some((node) => node.kind === "test.delegated" && node.state.status === "sleeping")) sleeping.resolve(call.value);
+			}, end() {},
+		}, context);
+		t.after(() => observation.detach());
+		harness.resume(); const submission = await root.submit({ type: "input", content: "delegate" }, context);
+		await entered.promise; const graph = await running.promise; await flush();
+		const nodes = Object.values(graph.tasks), tool = nodes.find((node) => node.kind === "pi.tool")!;
+		const generation = nodes.find((node) => node.kind === "pi.generation")!, child = nodes.find((node) => node.kind === "test.delegated")!;
+		assert.equal(tool.state.status === "completing" && tool.state.outcome, "completed");
+		assert.equal(tool.owner, generation.id);
+		assert.deepEqual(generation.state.status === "waiting" && generation.state.on, [tool.id]);
+		if (viaConversation) { assert.equal(child.owner, undefined); assert.ok(tool.conversations.includes(child.conversationId)); }
+		else assert.equal(child.owner, tool.id);
+		assert.equal(agentGraphState(graph), "working");
+		assert.deepEqual(reporterStates, ["idle", "working"], "no idle while owned execution holds Main");
+		release.resolve(); const asleep = await sleeping.promise; await flush();
+		assert.equal(agentGraphState(asleep), "idle", "a completing holder plus future sleep is not busy");
+		assert.deepEqual(reporterStates, ["idle", "working", "idle"]);
+		assert.equal((await submission.status(context)).status, "placed", "Main is still held, not finished");
+		await harness.abortTask(child.id, context); await submission.wait(context); await flush();
+		assert.equal(reporterStates.at(-1), "idle", "no stale ownership after the child drains");
+	});
+}
