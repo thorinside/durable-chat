@@ -145,12 +145,17 @@ export function parseTargetValidationRequest(value: unknown): TargetValidationRe
 	if (v.version !== PROJECT_TARGET_VALIDATION_VERSION) return launchError("projectLaunchUnsupported");
 	return { version: 1, sessionId: parseSource({ mainId: v.sessionId, runtimeId: v.expectedRuntimeId }).mainId, expectedRuntimeId: uuid(v.expectedRuntimeId), target: parseTarget(v.target) };
 }
+/** Canonical dev:ino:birthtimeMs grammar shared by live evidence and stored metadata. */
+export function parseStoreIdentity(value: unknown, code: ProjectLaunchCode = "projectLaunchInvalid"): string {
+	if (typeof value !== "string" || value.length > 256 || !/^\d+:\d+:\d+(?:\.\d+)?$/.test(value)) return launchError(code);
+	return value;
+}
 /** Strict decoding at the trusted owner boundary; consumers must additionally reserve and bind these facts. */
 export function parseLiveTargetEvidence(value: unknown, now = Date.now()): LiveTargetEvidence {
 	const v = object(value); keys(v, ["version", "state", "target", "cwd", "storePath", "physicalKey", "storeIdentity", "mainId", "runtimeId", "observedAt", "readiness"]);
 	if (v.version !== PROJECT_HELPER_VERSION || v.state !== "live" || v.readiness !== "ready" || typeof v.physicalKey !== "string" || !HEX.test(v.physicalKey)) return launchError("projectLaunchInvalid");
-	const cwd = text(v.cwd, 4096), storePath = text(v.storePath, 4096), storeIdentity = text(v.storeIdentity);
-	if (!isAbsolute(cwd) || !isAbsolute(storePath) || !/^\d+:\d+:\d+(?:\.\d+)?$/.test(storeIdentity)) return launchError("projectLaunchInvalid");
+	const cwd = text(v.cwd, 4096), storePath = text(v.storePath, 4096), storeIdentity = parseStoreIdentity(v.storeIdentity);
+	if (!isAbsolute(cwd) || !isAbsolute(storePath)) return launchError("projectLaunchInvalid");
 	const observedAt = positive(v.observedAt);
 	if (observedAt > now + 5_000 || observedAt < now - 5_000) return launchError("projectLaunchExpired");
 	const source = parseSource({ mainId: v.mainId, runtimeId: v.runtimeId });

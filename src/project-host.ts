@@ -3,8 +3,10 @@ import { openRuntime } from "./harness.ts";
 import { resolveConfig } from "./config.ts";
 import { readMcpServers } from "./mcp.ts";
 import { followJobs } from "./watch.ts";
-import { loadProjectReceipt, markProjectHostReady, verifyProjectHostReceipt } from "./project-state.ts";
-import { launchError } from "./project-launch-protocol.ts";
+import { loadProjectReceipt, markProjectHostReady, storeIdentity, verifyProjectHostReceipt } from "./project-state.ts";
+import { journalLaunchAttempt, readLaunchReceiptTrace, recordHostObservation, type LaunchJournalEvent } from "./project-launch-journal.ts";
+import { ownerAddress } from "./acp.ts";
+import { launchError, uuid } from "./project-launch-protocol.ts";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute } from "node:path";
 import { protectedAncestors } from "./project-launch-lock.ts";
@@ -64,8 +66,13 @@ function configuredAuthVariables(storePath: string, cwd: string, base: NodeJS.Pr
 }
 /** Fixed receipt entry point for tmux direct argv; never a shell command or arbitrary cwd/store selector. */
 export async function hostProject(id: string): Promise<void> {
+	const context: Omit<LaunchJournalEvent, "version" | "eventId" | "at" | "outcome" | "errorCode"> = { launchId: uuid(id), stage: "host", ...readLaunchReceiptTrace(id) };
+	return journalLaunchAttempt(context, () => runProjectHost(id, context));
+}
+async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>): Promise<void> {
 	const report = projectHostDiagnosticWriter(process.stderr, { launchId: id, pid: process.pid });
 	const receipt = verifyProjectHostReceipt(id);
+	Object.assign(context, { paths: { cwd: receipt.cwd, storePath: receipt.storePath } });
 	const original = { ...process.env };
 	const reporting = projectHerdrEnvironment(original);
 	const base = projectHostEnvironment(original);
@@ -94,6 +101,11 @@ export async function hostProject(id: string): Promise<void> {
 		if (runtime.acpError || !owner) return launchError("projectLaunchInterrupted");
 		detachReporter = await reporter?.watch(runtime);
 		markProjectHostReady(id, owner);
+		try {
+			recordHostObservation({ version: 1, launchId: receipt.launchId, ...owner, hostPid: process.pid, observedAt: Date.now(),
+				cwd: receipt.cwd, storePath: receipt.storePath, physicalKey: receipt.physicalKey, storeIdentity: storeIdentity(runtime.storePath), acpEndpoint: ownerAddress(runtime.storePath),
+				...(reporting ? { paneId: reporting.HERDR_PANE_ID, serverSocket: reporting.HERDR_SOCKET_PATH, serverLocation: dirname(reporting.HERDR_SOCKET_PATH!) } : {}) });
+		} catch { process.stderr.write("Launch host metadata could not be recorded.\n"); }
 		// This is the existing graph-follow owner path, with no input or prompt admission.
 		// The signal handler closes/checkpoints the runtime, causing the graph to settle/close.
 		await followJobs(runtime, { follow: true, signal: done.signal });
