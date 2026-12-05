@@ -3,7 +3,7 @@ import { resolveConfig } from "./config.ts";
 import { readMcpServers } from "./mcp.ts";
 import { followJobs } from "./watch.ts";
 import { loadProjectReceipt, markProjectHostReady, storeIdentity, verifyProjectHostReceipt } from "./project-state.ts";
-import { journalLaunchAttempt, recordHostObservation, type LaunchJournalEvent } from "./project-launch-journal.ts";
+import { journalLaunchAttempt, readLaunchReceiptTrace, recordHostObservation, type LaunchJournalEvent } from "./project-launch-journal.ts";
 import { ownerAddress } from "./acp.ts";
 import { launchError, uuid } from "./project-launch-protocol.ts";
 import { lstatSync, realpathSync, statSync } from "node:fs";
@@ -65,12 +65,12 @@ function configuredAuthVariables(storePath: string, cwd: string, base: NodeJS.Pr
 }
 /** Fixed receipt entry point for tmux direct argv; never a shell command or arbitrary cwd/store selector. */
 export async function hostProject(id: string): Promise<void> {
-	const context: Omit<LaunchJournalEvent, "version" | "eventId" | "at" | "outcome" | "errorCode"> = { launchId: uuid(id), stage: "host" };
+	const context: Omit<LaunchJournalEvent, "version" | "eventId" | "at" | "outcome" | "errorCode"> = { launchId: uuid(id), stage: "host", ...readLaunchReceiptTrace(id) };
 	return journalLaunchAttempt(context, () => runProjectHost(id, context));
 }
 async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>): Promise<void> {
 	const receipt = verifyProjectHostReceipt(id);
-	Object.assign(context, { requestId: receipt.requestId, projectId: receipt.target.projectId, checkoutId: receipt.target.checkoutId, paths: { cwd: receipt.cwd, storePath: receipt.storePath } });
+	Object.assign(context, { paths: { cwd: receipt.cwd, storePath: receipt.storePath } });
 	const original = { ...process.env };
 	const reporting = projectHerdrEnvironment(original);
 	const base = projectHostEnvironment(original);

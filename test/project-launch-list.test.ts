@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { listProjectLaunches } from "../src/project-launch-list.ts";
@@ -103,6 +103,32 @@ test("actual receipt-host entry records own PID and bounded failed setup, withou
 	assert.equal(failed.status, 1);
 	const row = (await listProjectLaunches(options)).launches[0]!; assert.equal(row.stage, "ready"); assert.equal(row.outcome, "failed"); assert.equal(row.errorCode, "projectLaunchInterrupted");
 	assert.ok(!JSON.stringify(row).includes("invalid-provider"));
+	const { readLaunchMetadata } = await import("../src/project-launch-journal.ts");
+	const missing = receipt.storePath + ".fixture-retained"; renameSync(receipt.storePath, missing);
+	try {
+		const failure = spawnSync(process.execPath, [cli, "project", "host", "--launch-id", receipt.launchId], { env, cwd, encoding: "utf8", timeout: 10_000 });
+		assert.equal(failure.status, 1); assert.equal(JSON.parse(failure.stdout).errorCode, "projectLaunchStateMissing");
+		const events = readLaunchMetadata(options).events.slice(-2);
+		assert.deepEqual(events.map((e) => e.outcome), ["started", "failed"]);
+		for (const e of events) {
+			assert.equal(e.requestId, receipt.requestId); assert.equal(e.projectId, target.projectId); assert.equal(e.checkoutId, target.checkoutId);
+			assert.equal(e.paths, undefined, "trace lookup does not claim target inspection or copy private receipt data");
+		}
+		assert.equal(events[1]!.errorCode, "projectLaunchStateMissing");
+		const db = new DatabaseSync(join(options.registryDir, "registry.sqlite"));
+		try {
+			const saved = db.prepare("SELECT data FROM receipts WHERE launchId=?").get(receipt.launchId) as { data: string };
+			db.prepare("UPDATE receipts SET data=? WHERE launchId=?").run(JSON.stringify({ ...JSON.parse(saved.data), requestId: "INVALID_PRIVATE_RECEIPT" }), receipt.launchId);
+		} finally { db.close(); }
+		const invalid = spawnSync(process.execPath, [cli, "project", "host", "--launch-id", receipt.launchId], { env, cwd, encoding: "utf8", timeout: 10_000 });
+		assert.equal(invalid.status, 1); assert.equal(JSON.parse(invalid.stdout).errorCode, "projectLaunchStateUnsafe");
+		const unverified = readLaunchMetadata(options).events.slice(-2);
+		assert.deepEqual(unverified.map((e) => e.outcome), ["started", "failed"]);
+		for (const e of unverified) {
+			assert.equal(e.requestId, undefined); assert.equal(e.projectId, undefined); assert.equal(e.checkoutId, undefined);
+			assert.ok(!JSON.stringify(e).includes("INVALID_PRIVATE_RECEIPT"));
+		}
+	} finally { renameSync(missing, receipt.storePath); }
 });
 
 test("authoritative append order wins tied or backwards clocks without discarding history or changing paging", async (t) => {

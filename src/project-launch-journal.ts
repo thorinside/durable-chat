@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, lstatSync, openSync, readSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
 import { projectRegistryDirectory, type ProjectStoreOptions } from "./project-state.ts";
-import { canonical, errorResult, isProjectLaunchCode, keys, launchError, object, parseSource, parseStoreIdentity, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
+import { canonical, digest, errorResult, HEX, isProjectLaunchCode, keys, launchError, object, parseCheckpoint, parseCreator, parseSource, parseStoreIdentity, parseTarget, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
 
 export const JOURNAL_PROTOCOL = { version: 1, projectJournal: 1 } as const;
 const STAGES = ["protocol", "inspect", "prepare", "host", "reconcile", "observe"] as const;
@@ -118,6 +118,35 @@ export function readLaunchMetadata(options: ProjectStoreOptions = {}): { receipt
 			return (db.prepare(`SELECT data FROM ${table} ORDER BY rowid ASC`).all() as Array<{ data: string }>).map((row) => JSON.parse(row.data) as unknown);
 		};
 		return { receipts: rows("receipts"), events: rows("launch_journal").map(parseJournalEvent), hosts: rows("launch_hosts").map(parseHost) };
+	} finally { db.close(); }
+}
+/** Correlation only, never admission: read protected metadata without touching target state or private runtime configuration. */
+export function readLaunchReceiptTrace(id: string, options: ProjectStoreOptions = {}): Pick<LaunchJournalEvent, "requestId" | "projectId" | "checkoutId"> {
+	const launchId = uuid(id), db = registry(options, false);
+	if (!db) return {};
+	try {
+		db.exec("BEGIN");
+		if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'").get()) return {};
+		const row = db.prepare("SELECT data FROM receipts WHERE launchId=?").get(launchId) as { data: string } | undefined;
+		if (!row) return {};
+		try {
+			const r = object(JSON.parse(row.data));
+			keys(r, ["version", "launchId", "requestId", "intentHash", "requestHash", "creator", "target", "cwd", "storePath", "physicalKey", "stateMode", "stage", "checkpoint", "mainId", "runtimeId", "stagingPath", "storeIdentity"]);
+			if (r.version !== 1 || uuid(r.launchId) !== launchId || !["preparing", "prepared", "ready"].includes(String(r.stage)) || !["reused", "forked"].includes(String(r.stateMode)) || typeof r.intentHash !== "string" || !HEX.test(r.intentHash) || typeof r.requestHash !== "string" || !HEX.test(r.requestHash)) return {};
+			const target = parseTarget(r.target), requestId = uuid(r.requestId), cwd = metadataPath(r.cwd), storePath = metadataPath(r.storePath);
+			const suffix = relative(cwd, storePath);
+			if (!suffix || suffix === ".." || suffix.startsWith("../") || isAbsolute(suffix) || r.physicalKey !== digest({ storePath })) return {};
+			parseCreator(r.creator);
+			if (Object.hasOwn(r, "checkpoint")) parseCheckpoint(r.checkpoint);
+			if (Object.hasOwn(r, "stagingPath")) metadataPath(r.stagingPath);
+			if (Object.hasOwn(r, "storeIdentity")) parseStoreIdentity(r.storeIdentity);
+			if (Object.hasOwn(r, "runtimeId")) uuid(r.runtimeId);
+			if (r.mainId !== undefined && (typeof r.mainId !== "string" || !/^main:[0-9a-f]{32}$/.test(r.mainId))) return {};
+			return { requestId, projectId: target.projectId, checkoutId: target.checkoutId };
+		} catch {
+			// A malformed receipt cannot supply verified trace IDs. The normal host verifier still decides admission.
+			return {};
+		}
 	} finally { db.close(); }
 }
 /** Actual local execution only: no invented row for failures before this process exists. */
