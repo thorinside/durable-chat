@@ -9,7 +9,8 @@ import { shortenHome } from "./format.ts";
 import { openBrowser } from "./browser.ts";
 
 /** Stop all UI observers before returning a lifecycle request. The caller owns the runtime. */
-export async function runTui(runtime: AppRuntime, notice?: RuntimeNotice): Promise<InteractiveExit> {
+/** `signal` ends the TUI as a quit, e.g. when a hosted project Main receives a shutdown signal. */
+export async function runTui(runtime: AppRuntime, notice?: RuntimeNotice, options: { signal?: AbortSignal } = {}): Promise<InteractiveExit> {
 	if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
 		throw new Error("The TUI needs an interactive terminal; use `durable-chat chat` or `ask`.");
 	}
@@ -21,6 +22,9 @@ export async function runTui(runtime: AppRuntime, notice?: RuntimeNotice): Promi
 		},
 	});
 	const quit = Promise.withResolvers<InteractiveExit>();
+	const abort = () => quit.resolve("quit");
+	if (options.signal?.aborted) return "quit";
+	options.signal?.addEventListener("abort", abort, { once: true });
 	const app = new Dashboard({
 		runtime,
 		openUrl: (url) => {
@@ -68,6 +72,7 @@ export async function runTui(runtime: AppRuntime, notice?: RuntimeNotice): Promi
 		terminal.setTitle(title);
 		return await quit.promise;
 	} finally {
+		options.signal?.removeEventListener("abort", abort);
 		try {
 			try { ui.stop(); }
 			finally { await app.stop(); }
