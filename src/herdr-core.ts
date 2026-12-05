@@ -1,8 +1,36 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
-import { protectedAncestors } from "./project-launch-lock.ts";
+import { lstatSync, readlinkSync, type Stats } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { createMainStatusReporter } from "./main-status.ts";
 import { createHerdrReporter } from "./herdr.ts";
+
+/** Check every traversed directory, not just realpath's final ancestry. Only root-owned
+ * directory aliases (e.g. macOS /tmp) are followed; their targets are checked too.
+ * Sticky root-owned temp directories protect existing same-user entries from replacement.
+ * Private protection must remain in the FINAL ancestry, not a directory left via `..`.
+ */
+function coreSocketParent(path: string, uid: number): { path: string; privateAncestor: boolean } | undefined {
+	let current = "/", links = 0;
+	const trusted = (info: Stats) => info.isDirectory() && (info.uid === 0 || info.uid === uid)
+		&& ((info.mode & 0o022) === 0 || (info.uid === 0 && (info.mode & 0o1000) !== 0));
+	const ancestry = [lstatSync(current)], pending = path.split("/");
+	if (!trusted(ancestry[0]!)) return;
+	while (pending.length) {
+		const part = pending.shift()!;
+		if (!part || part === ".") continue;
+		if (part === "..") { current = dirname(current); if (ancestry.length > 1) ancestry.pop(); continue; }
+		const next = join(current, part), info = lstatSync(next);
+		if (info.isSymbolicLink()) {
+			if (info.uid !== 0 || ++links > 40) return;
+			const target = readlinkSync(next);
+			if (isAbsolute(target)) { current = "/"; ancestry.length = 1; }
+			pending.unshift(...target.split("/"));
+			continue;
+		}
+		if (!trusted(info)) return;
+		current = next; ancestry.push(info);
+	}
+	return { path: current, privateAncestor: ancestry.some((info) => info.uid === uid && (info.mode & 0o077) === 0) };
+}
 
 /** Terminal identity, not hc CLI endpoint selection (HC_SOCKET/HC_SESSION) or TERM_PROGRAM.
  * Validate without connecting, starting a daemon, reading Core config, or executing a binary.
@@ -13,10 +41,12 @@ export function coreTerminalEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessE
 	if (!id || !/^t[1-9][0-9bcdfghjkmnpqrstvwxyz]{0,6}$/.test(id)
 		|| !socket || !isAbsolute(socket) || /[\x00-\x1f\x7f]/.test(socket)) return;
 	try {
-		const info = lstatSync(socket);
-		if (!process.getuid || !info.isSocket() || info.uid !== process.getuid() || (info.mode & 0o022) !== 0) return;
-		protectedAncestors(dirname(socket));
-		return { HC_TERMINAL_ID: id, HC_TERMINAL_SOCKET: realpathSync(socket) };
+		if (!process.getuid) return;
+		const uid = process.getuid(), parent = coreSocketParent(dirname(socket), uid);
+		if (!parent) return;
+		const physicalSocket = join(parent.path, basename(socket)), info = lstatSync(physicalSocket);
+		if (!info.isSocket() || info.uid !== uid || ((info.mode & 0o022) !== 0 && !parent.privateAncestor)) return;
+		return { HC_TERMINAL_ID: id, HC_TERMINAL_SOCKET: physicalSocket };
 	} catch { return; }
 }
 

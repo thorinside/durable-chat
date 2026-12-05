@@ -259,6 +259,14 @@ included. This does not run `hc`, connect to its socket, or start a Core daemon.
 
 Reporting requires TTY stdin **and** stdout, a valid `HC_TERMINAL_ID` and an
 absolute `HC_TERMINAL_SOCKET` naming a same-user socket in protected directories.
+Core inherits socket permissions from umask rather than chmodding the socket:
+a group/world-writable socket (e.g. 0775 with umask 0002) is accepted only behind
+a verified same-user private ancestor (no group/other permission bits, e.g. 0700).
+All traversed directories must be root/same-user owned and not group/world writable,
+except root-owned sticky directories such as `/tmp`. Socket symlinks and non-root-owned
+directory symlinks are rejected; root-owned directory aliases and their targets are
+checked. These Unix ownership/mode checks assume no ACL grants additional access,
+and trust root and same-account processes not to change the validated paths.
 `TERM_PROGRAM` is not a detection signal. `HC_SOCKET` and `HC_SESSION` select
 endpoints for the hc CLI, not the terminal receiving these bytes; they neither
 enable reporting nor redirect it. When both legacy and valid Core terminal

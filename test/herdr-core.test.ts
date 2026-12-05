@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import fs, { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { createServer } from "node:net";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { coreTerminalEnvironment, createCoreReporter, createTerminalStatusReporter } from "../src/herdr-core.ts";
@@ -9,13 +10,28 @@ import { projectHostEnvironment } from "../src/project-host.ts";
 import { flush, mainFixture, view } from "./fixtures/main-status.ts";
 
 async function fixture(t: TestContext) {
-	const dir = realpathSync(mkdtempSync("/tmp/dhc-")), socket = join(dir, "core.sock");
-	chmodSync(dir, 0o700);
-	const server = createServer(() => assert.fail("status must never connect to the Core socket"));
-	await new Promise<void>((resolve) => server.listen(socket, resolve)); chmodSync(socket, 0o600);
-	t.after(async () => { await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); });
-	const env = { HC_TERMINAL_ID: "t9z", HC_TERMINAL_SOCKET: socket };
-	return { dir, socket, env };
+	const dir = realpathSync(mkdtempSync("/tmp/dhc-")), socketDir = join(dir, "public"), socket = join(socketDir, "core.sock");
+	chmodSync(dir, 0o700); mkdirSync(socketDir); chmodSync(socketDir, 0o755);
+	// Match Core v0.1.23's bind without chmod, with deterministic inherited permissions.
+	// Change umask only in a scratch child, never in the concurrent test runner.
+	const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+		import { createServer } from "node:net";
+		const server = createServer(() => { throw new Error("status must never connect to the Core socket"); });
+		const previous = process.umask(0o002);
+		try { await new Promise((resolve, reject) => server.once("error", reject).listen(process.argv[1], resolve)); }
+		finally { process.umask(previous); }
+		process.send("ready");
+	`, socket], { env: { HOME: dir, PATH: "/usr/bin:/bin" }, stdio: ["ignore", "ignore", "pipe", "ipc"] });
+	let stderr = ""; child.stderr!.on("data", (data) => { stderr += data; });
+	const closed = once(child, "close");
+	t.after(async () => {
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+		await closed; rmSync(dir, { recursive: true, force: true }); assert.equal(stderr, "");
+	});
+	await Promise.race([once(child, "message"), closed.then(() => { throw new Error(`Early socket fixture exit: ${stderr}`); })]);
+	assert.equal(lstatSync(socket).mode & 0o777, 0o775, "bind inherits umask 0002 without chmod");
+	const env = { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socket };
+	return { dir, socketDir, socket, env };
 }
 
 test("Core emits EXACT whole frames for Main only, ignores job activity, and never clears foreign records", async (t) => {
@@ -49,7 +65,7 @@ test("Core needs validated terminal context AND TTY stdin/stdout, never a brand 
 		{ HC_TERMINAL_SOCKET: "relative.sock" }, { HC_TERMINAL_SOCKET: socket + "\n" },
 		{ HC_TERMINAL_SOCKET: join(dir, "missing") }, { HC_TERMINAL_SOCKET: join(dir, "file") }, { HC_TERMINAL_SOCKET: join(dir, "link") },
 	]) assert.equal(createCoreReporter({ ...env, ...change }, { isTTY: true }, output), undefined);
-	chmodSync(socket, 0o622); assert.equal(coreTerminalEnvironment(env), undefined); chmodSync(socket, 0o600);
+	chmodSync(socket, 0o622); assert.deepEqual(coreTerminalEnvironment(env), env, "private ancestor protects even a writable socket"); chmodSync(socket, 0o775);
 	chmodSync(dir, 0o777); assert.equal(coreTerminalEnvironment(env), undefined); chmodSync(dir, 0o700);
 	const lstat = fs.lstatSync;
 	const mock = t.mock.method(fs, "lstatSync", ((path: fs.PathLike, ...args: unknown[]) => {
@@ -62,7 +78,45 @@ test("Core needs validated terminal context AND TTY stdin/stdout, never a brand 
 	assert.deepEqual(coreTerminalEnvironment(env), env); assert.equal(writes, 0);
 });
 
-test("authoritative Core PTY wins over both envs, ignores CLI endpoint selectors, and never executes legacy CLI", async (t) => {
+test("umask-0002 socket needs a verified private ancestor and trustworthy traversal/replacement ancestry", { timeout: 10_000 }, async (t) => {
+	const { dir, socketDir, socket, env } = await fixture(t);
+	assert.deepEqual(coreTerminalEnvironment(env), env, "0700 ancestor protects a 0775 socket even through a 0755 child");
+	assert.deepEqual(coreTerminalEnvironment({ ...env, HC_TERMINAL_SOCKET: `/tmp/${dir.split("/").at(-1)}/public/core.sock` }), env,
+		"root-owned system directory aliases remain usable, including macOS /tmp");
+	chmodSync(dir, 0o755);
+	assert.equal(coreTerminalEnvironment(env), undefined, "0775 socket exposed without a private ancestor");
+	chmodSync(socket, 0o600);
+	assert.deepEqual(coreTerminalEnvironment(env), env, "non-writable sockets retain the existing protected-public-directory contract");
+	chmodSync(socket, 0o775);
+	const privateDir = join(dir, "private"); mkdirSync(privateDir, { mode: 0o700 }); chmodSync(privateDir, 0o700);
+	assert.equal(coreTerminalEnvironment({ ...env, HC_TERMINAL_SOCKET: `${privateDir}/../public/core.sock` }), undefined,
+		"a private directory left via .. does not protect the socket");
+	chmodSync(socketDir, 0o700);
+	assert.deepEqual(coreTerminalEnvironment(env), env, "immediate private parent also protects the socket");
+	chmodSync(dir, 0o775);
+	assert.equal(coreTerminalEnvironment(env), undefined, "private child can still be replaced through a writable ancestor");
+	chmodSync(dir, 0o700); chmodSync(socketDir, 0o775);
+	assert.equal(coreTerminalEnvironment(env), undefined, "writable ancestry is rejected even behind a private directory");
+	chmodSync(socketDir, 0o755);
+	const unsafe = join(dir, "unsafe"); mkdirSync(unsafe); chmodSync(unsafe, 0o777);
+	assert.equal(coreTerminalEnvironment({ ...env, HC_TERMINAL_SOCKET: `${unsafe}/../public/core.sock` }), undefined,
+		"realpath must not conceal writable traversal ancestry");
+	const alias = join(dir, "alias"); symlinkSync(socketDir, alias);
+	if (process.getuid!() !== 0) assert.equal(coreTerminalEnvironment({ ...env, HC_TERMINAL_SOCKET: join(alias, "core.sock") }), undefined,
+		"non-system directory symlinks are not trusted");
+
+	const lstat = fs.lstatSync;
+	const mock = t.mock.method(fs, "lstatSync", ((path: fs.PathLike, ...args: unknown[]) => {
+		const info = (lstat as any)(path, ...args);
+		return path === socketDir ? Object.assign(Object.create(info), { uid: process.getuid!() + 1 }) : info;
+	}) as typeof fs.lstatSync);
+	syncBuiltinESMExports();
+	try { assert.equal(coreTerminalEnvironment(env), undefined, "foreign-owned ancestor cannot protect an owned socket"); }
+	finally { mock.mock.restore(); syncBuiltinESMExports(); }
+	assert.deepEqual(coreTerminalEnvironment(env), env);
+});
+
+test("umask-0002 Core PTY wins over both envs, ignores CLI endpoint selectors, and never executes legacy CLI", async (t) => {
 	const { dir, env, socket } = await fixture(t), bytes: string[] = [];
 	const binary = join(dir, "legacy"), log = join(dir, "executed");
 	writeFileSync(binary, `#!/bin/sh\ntouch '${log}'\n`, { mode: 0o700 });
