@@ -25,6 +25,12 @@ export const mainIdForStore = (path: string): string => { const s = statSync(pat
 import { createHash } from "node:crypto";
 const digestText = (text: string) => createHash("sha256").update(text).digest("hex");
 const logicalIdentity = (target: LaunchTarget, cwd: string) => digest({ workspaceId: target.workspaceId, projectId: target.projectId, checkoutId: target.checkoutId, cwd });
+/** Shared authoritative logical-ownership predicate; callers supply only already-read registry metadata. */
+export function assertProjectTargetIdentity(identity: string | undefined, target: LaunchTarget, cwd: string): string {
+	const actual = logicalIdentity(target, cwd);
+	if (identity !== undefined && identity !== actual) launchError("projectLaunchConflict");
+	return actual;
+}
 /** Existing project state may predate private defaults, but no other uid/group may write it. */
 function ownedStateFile(path: string, matchingStagingFile?: string): void {
 	const stat = lstatSync(path);
@@ -117,6 +123,24 @@ function saveReceipt(db: DatabaseSync, receipt: StoredReceipt, key: string): voi
 }
 function publicReceipt(receipt: StoredReceipt): LaunchReceipt { const { stagingPath: _stage, storeIdentity: _identity, ...result } = receipt; return result; }
 
+/** Same immutable binding/seed policy for a snapshot validator or an exclusively owned SQLite handle. */
+export function validateProjectDatabaseBinding(db: DatabaseSync, target: LaunchTarget, expectedSeed?: { launchId: string; intentHash: string }): boolean {
+	try {
+		const bound = db.prepare("SELECT r.kind,r.version,r.content FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind=? AND d.scope_kind='session' AND d.retired_at IS NULL ORDER BY r.seq DESC LIMIT 1").get(JSON.stringify("durable-chat.project-binding")) as { kind: string; version: number; content: string } | undefined;
+		if (bound) {
+			if (bound.kind !== "base" || bound.version !== 1) return launchError("projectLaunchStateIncompatible");
+			const value = JSON.parse(bound.content) as { target?: LaunchTarget; launchId?: string; intentHash?: string };
+			const previous = value.target;
+			if (!previous || logicalIdentity(previous, realpathSync(previous.cwd)) !== logicalIdentity(target, realpathSync(target.cwd))) return launchError("projectLaunchConflict");
+			if (expectedSeed && (value.launchId !== expectedSeed.launchId || value.intentHash !== expectedSeed.intentHash)) return launchError("projectLaunchConflict");
+		} else if (expectedSeed) return launchError("projectLaunchConflict");
+		return bound !== undefined;
+	} catch (error) {
+		if (error instanceof Error && "code" in error && String(error.code).startsWith("projectLaunch")) throw error;
+		return launchError("projectLaunchStateIncompatible");
+	}
+}
+
 /** Read only: never open a Harness, migrate another owner's DB, resolve auth, or run tasks. */
 export function validateProjectDatabase(path: string, target: LaunchTarget, expectedSeed?: { launchId: string; intentHash: string }, matchingStagingFile?: string): void {
 	ownedStateFile(path, matchingStagingFile);
@@ -164,14 +188,7 @@ export function validateProjectDatabase(path: string, target: LaunchTarget, expe
 			const rows = db.prepare("SELECT r.version FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind=? AND d.retired_at IS NULL AND r.seq=(SELECT MAX(latest.seq) FROM document_revisions latest WHERE latest.document_id=d.id)").all(JSON.stringify(token.definition.kind)) as Array<{ version?: number }>;
 			if (rows.some((row) => typeof row.version !== "number" || row.version > token.definition.version || (row.version < token.definition.version && !token.definition.migrate))) return launchError("projectLaunchStateIncompatible");
 		}
-		const bound = db.prepare("SELECT r.kind,r.version,r.content FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind=? AND d.scope_kind='session' AND d.retired_at IS NULL ORDER BY r.seq DESC LIMIT 1").get(JSON.stringify("durable-chat.project-binding")) as { kind: string; version: number; content: string } | undefined;
-		if (bound) {
-			if (bound.kind !== "base" || bound.version !== 1) return launchError("projectLaunchStateIncompatible");
-			const value = JSON.parse(bound.content) as { target?: LaunchTarget; launchId?: string; intentHash?: string };
-			const previous = value.target;
-			if (!previous || logicalIdentity(previous, realpathSync(previous.cwd)) !== logicalIdentity(target, realpathSync(target.cwd))) return launchError("projectLaunchConflict");
-			if (expectedSeed && (value.launchId !== expectedSeed.launchId || value.intentHash !== expectedSeed.intentHash)) return launchError("projectLaunchConflict");
-		} else if (expectedSeed) return launchError("projectLaunchConflict");
+		validateProjectDatabaseBinding(db, target, expectedSeed);
 	} catch (error) {
 		if (error instanceof Error && "code" in error && String(error.code).startsWith("projectLaunch")) throw error;
 		return launchError("projectLaunchStateIncompatible");
@@ -231,7 +248,7 @@ export function inspectProjectTarget(raw: LaunchTarget, options: ProjectStoreOpt
 	const db = openRegistry(options);
 	try {
 		const known = db.prepare("SELECT identity,initialized FROM targets WHERE physicalKey=?").get(physicalKey) as { identity: string; initialized: number } | undefined;
-		if (known && known.identity !== logicalIdentity(target, cwd)) return launchError("projectLaunchConflict");
+		assertProjectTargetIdentity(known?.identity, target, cwd);
 		if (known && !existing) {
 			const lease = acquireFileMutex(join(options.registryDir ?? projectRegistryDirectory(), physicalKey, "initialization.sqlite"));
 			lease();

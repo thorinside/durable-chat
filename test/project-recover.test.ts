@@ -3,16 +3,19 @@ import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openExistingRecoveryDatabase, recoverProjectStore } from "../src/project-recover.ts";
 import { acquireFileMutex, acquireStoreLease } from "../src/project-launch-lock.ts";
 import { digest, type LaunchTarget } from "../src/project-launch-protocol.ts";
-import { storeIdentity, validateProjectDatabase } from "../src/project-state.ts";
+import { inspectProjectTarget, storeIdentity, validateProjectDatabase } from "../src/project-state.ts";
 
 function fixture(t: TestContext) {
 	const dir = realpathSync(mkdtempSync("/tmp/dchat-recover-")), path = join(dir, "store.sqlite");
 	const options = { registryDir: join(dir, "registry"), hostRoot: join(dir, "hosts") };
+	mkdirSync(join(dir, ".durable-chat"), { mode: 0o700 });
+	writeFileSync(join(dir, ".durable-chat/config.yaml"), "store: store.sqlite\n", { mode: 0o600 });
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const writer = new DatabaseSync(path);
 	chmodSync(path, 0o600);
@@ -137,11 +140,12 @@ test("malformed/live PID sentinels and uncertain host generations are never clea
 test("known receipt/initialized records are immutable and mismatched known identity rejects", (t) => {
 	const f = fixture(t); f.close(); mkdirSync(f.options.registryDir, { mode: 0o700 });
 	const path = join(f.options.registryDir, "registry.sqlite"), db = new DatabaseSync(path); chmodSync(path, 0o600);
-	const receipt = { version: 1, launchId: randomUUID(), requestId: randomUUID(), physicalKey: digest({ storePath: f.path }),
+	const target = { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd: f.dir, routeRevision: "fixture" };
+	const receipt = { version: 1, target, launchId: randomUUID(), requestId: randomUUID(), physicalKey: digest({ storePath: f.path }),
 		storePath: f.path, storeIdentity: storeIdentity(f.path), stage: "ready", stateMode: "reused" };
 	db.exec("CREATE TABLE receipts(data TEXT); CREATE TABLE targets(physicalKey TEXT, identity TEXT, initialized INTEGER); CREATE TABLE attempt_history(status TEXT)");
 	db.prepare("INSERT INTO receipts VALUES(?)").run(JSON.stringify(receipt));
-	db.prepare("INSERT INTO targets VALUES(?, ?, 1)").run(receipt.physicalKey, "unchanged-known-identity");
+	db.prepare("INSERT INTO targets VALUES(?, ?, 1)").run(receipt.physicalKey, digest({ workspaceId: target.workspaceId, projectId: target.projectId, checkoutId: target.checkoutId, cwd: f.dir }));
 	db.exec("INSERT INTO attempt_history VALUES('failed'),('unknown')"); db.close();
 	const before = readFileSync(path);
 	recoverProjectStore({ storePath: f.path }, f.options);
@@ -165,9 +169,65 @@ test("receipt selector pins existing identity, leaves historical ready immutable
 	const target = { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd: f.dir, routeRevision: "fixture" };
 	const receipt = { version: 1, launchId, requestId: randomUUID(), target, physicalKey: digest({ storePath: f.path }), storePath: f.path,
 		storeIdentity: storeIdentity(f.path), stage: "ready", stateMode: "reused", intentHash: "private-not-output", checkpoint: { conversationId: 1, entryId: 2 } };
-	db.exec("CREATE TABLE receipts(launchId TEXT, data TEXT)"); db.prepare("INSERT INTO receipts VALUES(?,?)").run(launchId, JSON.stringify(receipt)); db.close();
+	db.exec("CREATE TABLE targets(physicalKey TEXT,identity TEXT,initialized INTEGER); CREATE TABLE receipts(launchId TEXT, data TEXT)"); db.prepare("INSERT INTO receipts VALUES(?,?)").run(launchId, JSON.stringify(receipt)); db.close();
 	const before = readFileSync(path), result = recoverProjectStore({ launchId }, f.options);
 	assert.equal(result.outcome, "checkpointed"); assert.equal(result.stateValidation, "blocked"); assert.equal(result.validationErrorCode, "projectLaunchStateIncompatible");
 	assert.equal(result.launchId, launchId); assert.equal(JSON.stringify(result).includes("private-not-output"), false);
 	assert.deepEqual(readFileSync(path), before);
+});
+
+
+// Minimal compatible rows expose authoritative identity/seed policy without a Harness or provider.
+function projectFixture(t: TestContext, alteredSeed?: { launchId?: string; intentHash?: string }) {
+	const f = fixture(t), target: LaunchTarget = { workspaceId: randomUUID(), projectId: randomUUID(), checkoutId: randomUUID(), runnerId: randomUUID(), cwd: f.dir, routeRevision: "fixture" };
+	const seed = { version: 1, launchId: randomUUID(), requestId: randomUUID(), creator: { kind: "apiKey", id: "fixture-owner" }, target,
+		cwd: f.dir, storePath: f.path, physicalKey: digest({ storePath: f.path }), storeIdentity: storeIdentity(f.path),
+		stage: "ready", stateMode: "forked", intentHash: "a".repeat(64), requestHash: "b".repeat(64) };
+	f.writer.exec("CREATE TABLE durable_schema(singleton INTEGER PRIMARY KEY,version INTEGER); CREATE TABLE conversations(id INTEGER PRIMARY KEY,record TEXT); CREATE TABLE tasks(status TEXT,record TEXT); CREATE TABLE documents(id INTEGER PRIMARY KEY,kind TEXT,scope_kind TEXT,retired_at INTEGER); CREATE TABLE document_revisions(document_id INTEGER,seq INTEGER,kind TEXT,version INTEGER,content TEXT)");
+	f.writer.prepare("INSERT INTO durable_schema VALUES(1,?)").run(CURRENT_SQLITE_SCHEMA_VERSION);
+	f.writer.exec(`INSERT INTO conversations VALUES(1,'{"id":1}')`);
+	f.writer.prepare("INSERT INTO documents VALUES(1,?,'session',NULL)").run(JSON.stringify("durable-chat.project-binding"));
+	f.writer.prepare("INSERT INTO document_revisions VALUES(1,1,'base',1,?)").run(JSON.stringify({ target, launchId: seed.launchId, intentHash: seed.intentHash, ...alteredSeed }));
+	f.close();
+	const settled = new DatabaseSync(f.path); settled.prepare("SELECT name FROM sqlite_schema LIMIT 1").get(); settled.exec("PRAGMA wal_checkpoint(TRUNCATE)"); settled.close();
+	mkdirSync(f.options.registryDir, { mode: 0o700 });
+	const registry = join(f.options.registryDir, "registry.sqlite"), db = new DatabaseSync(registry); chmodSync(registry, 0o600);
+	db.exec("CREATE TABLE targets(physicalKey TEXT PRIMARY KEY,identity TEXT NOT NULL,initialized INTEGER NOT NULL DEFAULT 0); CREATE TABLE receipts(launchId TEXT PRIMARY KEY,requestKey TEXT NOT NULL UNIQUE,requestHash TEXT NOT NULL,data TEXT NOT NULL)");
+	db.prepare("INSERT INTO targets VALUES(?,?,1)").run(seed.physicalKey, digest({ workspaceId: target.workspaceId, projectId: target.projectId, checkoutId: target.checkoutId, cwd: f.dir }));
+	db.prepare("INSERT INTO receipts VALUES(?,?,?,?)").run(seed.launchId, randomUUID(), seed.requestHash, JSON.stringify(seed)); db.close();
+	return { ...f, target, seed, registry };
+}
+
+test("initialized registry logical conflict blocks recovery just as authoritative inspection, including explicit expected-identity selection", (t) => {
+	const f = projectFixture(t), registry = new DatabaseSync(f.registry);
+	registry.prepare("UPDATE targets SET identity=? WHERE physicalKey=?").run("conflicting-logical-identity", f.seed.physicalKey); registry.close();
+	const before = readFileSync(f.path), beforeRegistry = readFileSync(f.registry);
+	assert.throws(() => inspectProjectTarget(f.target, f.options), { code: "projectLaunchConflict" });
+	assert.throws(() => recoverProjectStore({ launchId: f.seed.launchId }, f.options), { code: "projectLaunchConflict" });
+	assert.throws(() => recoverProjectStore({ storePath: f.path, expectedIdentity: f.seed.storeIdentity }, f.options), { code: "projectLaunchConflict" });
+	assert.deepEqual(readFileSync(f.path), before); assert.deepEqual(readFileSync(f.registry), beforeRegistry);
+});
+
+for (const field of ["launchId", "intentHash"] as const) test(`original forked receipt ${field} mismatch cannot validate recovery when authoritative seed validation conflicts`, (t) => {
+	const f = projectFixture(t, field === "launchId" ? { launchId: randomUUID() } : { intentHash: "f".repeat(64) });
+	assert.throws(() => validateProjectDatabase(f.path, f.target, f.seed), { code: "projectLaunchConflict" });
+	const beforeRegistry = readFileSync(f.registry), expected = checksum(f.path);
+	const result = recoverProjectStore({ launchId: f.seed.launchId }, f.options);
+	assert.equal(result.outcome, "checkpointed"); assert.equal(result.stateValidation, "blocked"); assert.equal(result.validationErrorCode, "projectLaunchConflict");
+	assert.equal(checksum(f.path), expected); assert.deepEqual(readFileSync(f.registry), beforeRegistry);
+});
+
+test("reused receipt B validates against original external seed A, never B's different intent hash", (t) => {
+	const f = projectFixture(t), reused = { ...f.seed, launchId: randomUUID(), requestId: randomUUID(), stateMode: "reused", intentHash: "c".repeat(64) };
+	const registry = new DatabaseSync(f.registry); registry.prepare("INSERT INTO receipts VALUES(?,?,?,?)").run(reused.launchId, randomUUID(), reused.requestHash, JSON.stringify(reused)); registry.close();
+	validateProjectDatabase(f.path, f.target, f.seed);
+	const result = recoverProjectStore({ launchId: reused.launchId }, f.options);
+	assert.equal(result.stateValidation, "validated"); assert.equal(result.validationErrorCode, undefined);
+});
+
+test("reused receipt with missing original external seed proof stays unknown, not self-attested from database binding", (t) => {
+	const f = projectFixture(t), reused = { ...f.seed, stateMode: "reused", launchId: randomUUID(), intentHash: "c".repeat(64) };
+	const registry = new DatabaseSync(f.registry); registry.prepare("UPDATE receipts SET launchId=?,data=?").run(reused.launchId, JSON.stringify(reused)); registry.close();
+	const result = recoverProjectStore({ launchId: reused.launchId }, f.options);
+	assert.equal(result.outcome, "checkpointed"); assert.equal(result.stateValidation, "unknown");
 });

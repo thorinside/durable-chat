@@ -3,12 +3,12 @@ import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { acquireFileMutex, acquireStoreLease, privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
-import { projectRegistryDirectory, storeIdentity, validateProjectDatabase } from "./project-state.ts";
-import { digest, errorResult, launchError, parseTarget, uuid, type LaunchTarget } from "./project-launch-protocol.ts";
+import { assertProjectTargetIdentity, projectRegistryDirectory, resolveProjectTarget, storeIdentity, validateProjectDatabase, validateProjectDatabaseBinding } from "./project-state.ts";
+import { canonical, digest, errorResult, launchError, parseTarget, uuid, type LaunchTarget } from "./project-launch-protocol.ts";
 
 export type RecoverySelector = { launchId: string } | { storePath: string; expectedIdentity?: string };
 type RecoveryOptions = { registryDir?: string; hostRoot?: string };
-type Selection = { storePath: string; expectedIdentity: string; launchId?: string; target?: LaunchTarget };
+type Selection = { storePath: string; expectedIdentity: string; launchId?: string; target?: LaunchTarget; expectedSeed?: { launchId: string; intentHash: string } };
 const present = (path: string) => lstatSync(path, { throwIfNoEntry: false });
 function checkedStore(path: string): string {
 	if (!isAbsolute(path) || /[\x00-\x1f\x7f]/.test(path)) return launchError("projectLaunchInvalid");
@@ -41,14 +41,34 @@ function registrySelection(selector: RecoverySelector, options: RecoveryOptions)
 			const row = db.prepare("SELECT data FROM receipts WHERE launchId=?").get(uuid(selector.launchId)) as { data: string } | undefined;
 			if (!row) return launchError("projectLaunchStateMissing");
 			const receipt = JSON.parse(row.data);
-			if (receipt.version !== 1 || !["prepared", "ready"].includes(receipt.stage) || typeof receipt.storePath !== "string" || typeof receipt.storeIdentity !== "string" || receipt.launchId !== selector.launchId.toLowerCase()) return launchError("projectLaunchConflict");
+			if (receipt.version !== 1 || !["prepared", "ready"].includes(receipt.stage) || typeof receipt.storePath !== "string" || typeof receipt.storeIdentity !== "string" || receipt.launchId !== selector.launchId.toLowerCase() || receipt.physicalKey !== digest({ storePath: receipt.storePath })) return launchError("projectLaunchConflict");
 			chosen = { storePath: receipt.storePath, expectedIdentity: receipt.storeIdentity, launchId: uuid(receipt.launchId), target: parseTarget(receipt.target) };
 		}
 		const selection = chosen!, key = digest({ storePath: selection.storePath });
+		const known = db.prepare("SELECT identity FROM targets WHERE physicalKey=?").get(key) as { identity: string } | undefined;
+		let logicalIdentity = known?.identity;
 		const rows = db.prepare("SELECT data FROM receipts WHERE json_extract(data,'$.physicalKey')=?").all(key) as Array<{ data: string }>;
 		for (const row of rows) {
 			const receipt = JSON.parse(row.data);
 			if (receipt.version !== 1 || receipt.stage === "preparing" || receipt.storePath !== selection.storePath || receipt.physicalKey !== key || receipt.storeIdentity !== selection.expectedIdentity) return launchError("projectLaunchConflict");
+			if (receipt.target !== undefined) {
+				const target = parseTarget(receipt.target);
+				logicalIdentity = assertProjectTargetIdentity(logicalIdentity, target, realpathSync(target.cwd));
+				selection.target ??= target;
+			}
+			if (receipt.stateMode === "forked") {
+				if (!receipt.target || typeof receipt.intentHash !== "string" || !/^[0-9a-f]{64}$/.test(receipt.intentHash)) return launchError("projectLaunchStateUnsafe");
+				const seed = { launchId: uuid(receipt.launchId), intentHash: receipt.intentHash };
+				if (selection.expectedSeed && canonical(selection.expectedSeed) !== canonical(seed)) return launchError("projectLaunchConflict");
+				selection.expectedSeed = seed; // External original seed A, never reused receipt B or a database self-attestation.
+			}
+		}
+		if (known && !selection.target) return launchError("projectLaunchConflict");
+		if (selection.target) {
+			assertProjectTargetIdentity(logicalIdentity, selection.target, realpathSync(selection.target.cwd));
+			// Authoritative filesystem-only selection is safe with WAL; do not invoke the unowned SQLite guard here.
+			const selected = resolveProjectTarget(selection.target);
+			if (selected.state !== "existing" || selected.storePath !== selection.storePath || selected.physicalKey !== key) return launchError("projectLaunchConflict");
 		}
 		return selection;
 	} finally { db.close(); }
@@ -90,6 +110,7 @@ export function recoverProjectStore(selector: RecoverySelector, options: Recover
 		// An existing offer/generation needs the manager's retirement proof, not a guessed PID/socket verdict.
 		if (present(join(host, "owner.json")) || present(join(host, "host-marker.sqlite"))) return launchError("projectLaunchConflict");
 		assertIdentity(selection);
+		if (canonical(registrySelection(selector, options)) !== canonical(selection)) return launchError("projectLaunchConflict");
 		for (const suffix of ["-wal", "-shm", ".lock"]) if (present(path + suffix)) privateFile(path + suffix);
 		if (present(path + "-journal")) return launchError("projectLaunchStateUnsafe");
 		const marker = staleSentinel(path + ".lock");
@@ -106,6 +127,13 @@ export function recoverProjectStore(selector: RecoverySelector, options: Recover
 		try { db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT"); }
 		catch { return launchError("projectLaunchBusy"); }
 		assertIdentity(selection);
+		let bindingPresent = false;
+		let preflightValidationError: ReturnType<typeof errorResult>["errorCode"] | undefined;
+		if (selection.target) {
+			try { bindingPresent = validateProjectDatabaseBinding(db, selection.target, selection.expectedSeed); }
+			catch (error) { preflightValidationError = errorResult(error).errorCode; }
+		}
+		// Logical validation never authorizes launch. Physical, data-preserving maintenance has a separate outcome.
 		if ((db.prepare("PRAGMA quick_check").get() as { quick_check?: string }).quick_check !== "ok") return launchError("projectLaunchStateIncompatible");
 		const checkpoint = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number; log: number; checkpointed: number };
 		if (checkpoint.busy !== 0 || checkpoint.log !== 0 || checkpoint.checkpointed !== 0) return launchError("projectLaunchBusy");
@@ -121,8 +149,11 @@ export function recoverProjectStore(selector: RecoverySelector, options: Recover
 		let stateValidation: "validated" | "blocked" | "unknown" = "unknown";
 		let validationErrorCode: ReturnType<typeof errorResult>["errorCode"] | undefined;
 		if (selection.target) {
-			try { validateProjectDatabase(path, selection.target); stateValidation = "validated"; }
-			catch (error) { stateValidation = "blocked"; validationErrorCode = errorResult(error).errorCode; }
+			if (preflightValidationError) { stateValidation = "blocked"; validationErrorCode = preflightValidationError; }
+			else try {
+				validateProjectDatabase(path, selection.target, selection.expectedSeed);
+				if (selection.launchId && (!bindingPresent || selection.expectedSeed)) stateValidation = "validated";
+			} catch (error) { stateValidation = "blocked"; validationErrorCode = errorResult(error).errorCode; }
 		}
 		return { version: 1 as const, operation: "offlineWalRecovery" as const, outcome: "checkpointed" as const,
 			...(selection.launchId ? { launchId: selection.launchId } : {}), storePath: path, storeIdentity: selection.expectedIdentity,
