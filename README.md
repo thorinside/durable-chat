@@ -236,15 +236,58 @@ fixed schemas and SQL owned by the referenced source. It never imports helper
 code into a runner or turns journal availability into authority.
 No recovery or automatic retry command is provided by this metadata surface.
 
-## Herdr pane status
+## Herdr status (legacy and Core)
 
-Run `dchat` normally in a Herdr pane. The TUI and plain chat report `dchat` to
+### Legacy Herdr
+
+Run `dchat` normally in a legacy Herdr pane. The TUI and plain chat report `dchat` to
 Herdr's agent sidebar: working during a Main turn, idle when Main is ready
 (Herdr may show a finished turn as Done), and removed when you quit. ACP prompts
 sent to that same Main update the sidebar too. Background jobs don't change the
 pane status. This uses Herdr's custom agent
 reporting API, not `herdr agent start` or automatic session restore. If Herdr is
 unavailable, `dchat` still runs normally.
+
+### Herdr Core (`hc`)
+
+The TUI and plain interactive chat also support Core's native terminal status
+contract (verified against [v0.1.23 status.rs](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/status.rs)).
+Main reports idle/working using fixed OSC 7501 frames on its terminal output:
+`ESC ] 7501 ; state=idle:app=dchat ESC \` (or `state=working`). ACP prompts to
+that same Main count; background jobs do not. No transcript or dynamic label is
+included. This does not run `hc`, connect to its socket, or start a Core daemon.
+
+Reporting requires TTY stdin **and** stdout, a valid `HC_TERMINAL_ID` and an
+absolute `HC_TERMINAL_SOCKET` naming a same-user socket in protected directories.
+`TERM_PROGRAM` is not a detection signal. `HC_SOCKET` and `HC_SESSION` select
+endpoints for the hc CLI, not the terminal receiving these bytes; they neither
+enable reporting nor redirect it. When both legacy and valid Core terminal
+contexts are present, Core wins on an interactive terminal (no double reporting).
+Otherwise the legacy behavior remains. Receipt-hosted chat validates/captures
+this telemetry before sanitizing its environment; no `HC_*` variables enter
+target runtime, authentication, config or MCP discovery.
+
+Core's root `state=clear` removes **all** child records, and `app=dchat` is not an
+ownership token. dchat therefore stops its observer without emitting that
+unscoped clear, leaving other programs' records intact. Core resets status on
+program exit/root-shell return; nested shells or backgrounding may leave stale
+status until Core resets it. Metadata checks are same-account provenance checks,
+not proof of exclusive PTY/status ownership. Do not copy terminal metadata into
+unrelated terminal sessions.
+
+To start a Core terminal, use absolute project and executable paths, for example:
+
+```sh
+hc run --bg --name dchat --cwd /abs/project /abs/dchat
+hc attach dchat
+```
+
+See [Core's command guide](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/SKILL.md)
+and [security model](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/security.md).
+`hc run` creates a Core terminal, not a legacy pane; Herdr-app space/tab labels
+and visibility are separate UI concerns. This adapter does **not** add a
+Substrate Core project-launch backend. Batch commands, non-TTY Core sessions,
+and ACP relay/serve JSON-RPC stdout never receive adapter OSC output.
 
 ## ACP attachment to an already-running Main
 
