@@ -3,11 +3,13 @@ import { closeSync, lstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { privateDirectory, privateFile, protectedAncestors } from "./project-launch-lock.ts";
-import { appendJournalEvent, initializeJournalSchema } from "./project-journal-append.ts";
+import { appendJournalEvent, initializeJournalSchema, JOURNAL_TABLE_SQL } from "./project-journal-append.ts";
 import { projectJournalDirectory as projectRegistryDirectory, parseJournalEvent, metadataPath, metadataTime, type LaunchJournalEvent, type JournalStoreOptions as ProjectStoreOptions } from "./project-journal-contract.ts";
 export { JOURNAL_PROTOCOL, parseJournalEvent, metadataPath, metadataTime, type LaunchJournalEvent, type JournalPaths } from "./project-journal-contract.ts";
 import { canonical, digest, errorResult, HEX, keys, launchError, object, parseCheckpoint, parseCreator, parseSource, parseStoreIdentity, parseTarget, uuid, type ProjectLaunchCode } from "./project-launch-protocol.ts";
 
+const JOURNAL_TABLE = JOURNAL_TABLE_SQL.launch_journal;
+const HOSTS_TABLE = JOURNAL_TABLE_SQL.launch_hosts;
 export type HostObservation = {
 	version: 1; launchId: string; mainId: string; runtimeId: string; hostPid: number; observedAt: number;
 	cwd: string; storePath: string; physicalKey: string; storeIdentity: string; acpEndpoint: string;
@@ -23,6 +25,29 @@ function parseHost(value: unknown): HostObservation {
 		...(v.paneId === undefined ? {} : { paneId: v.paneId as string }),
 		...(v.serverLocation === undefined ? {} : { serverLocation: metadataPath(v.serverLocation) }),
 		...(v.serverSocket === undefined ? {} : { serverSocket: metadataPath(v.serverSocket) }) };
+}
+/** Distinguish the writer's legitimate journal-only schema from missing/corrupt ownership metadata.
+ * Read the caller's existing snapshot only; telemetry never supplies authoritative ownership facts.
+ */
+export function hasLaunchOwnershipMetadata(db: DatabaseSync): boolean {
+	const ownership = db.prepare("SELECT type FROM sqlite_schema WHERE name IN ('targets','receipts')").all() as Array<{ type: string }>;
+	if (ownership.length) {
+		if (ownership.length !== 2 || ownership.some((row) => row.type !== "table")) return launchError("projectLaunchStateUnsafe");
+		return true;
+	}
+	const schema = db.prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name").all() as Array<{ name: string; sql: string }>;
+	if (schema.length !== 2 || schema[0]!.name !== "launch_hosts" || schema[0]!.sql !== HOSTS_TABLE || schema[1]!.name !== "launch_journal" || schema[1]!.sql !== JOURNAL_TABLE) return launchError("projectLaunchStateUnsafe");
+	try {
+		for (const row of db.prepare("SELECT eventId,launchId,at,data FROM launch_journal").all() as Array<{ eventId: string; launchId: string; at: number; data: string }>) {
+			const event = parseJournalEvent(JSON.parse(row.data));
+			if (event.eventId !== row.eventId || event.launchId !== row.launchId || event.at !== row.at) return launchError("projectLaunchStateUnsafe");
+		}
+		for (const row of db.prepare("SELECT runtimeId,launchId,observedAt,data FROM launch_hosts").all() as Array<{ runtimeId: string; launchId: string; observedAt: number; data: string }>) {
+			const host = parseHost(JSON.parse(row.data));
+			if (host.runtimeId !== row.runtimeId || host.launchId !== row.launchId || host.observedAt !== row.observedAt) return launchError("projectLaunchStateUnsafe");
+		}
+	} catch { return launchError("projectLaunchStateUnsafe"); }
+	return false;
 }
 /** The existing canonical registry only. Read mode never creates/migrates or opens conversation SQLite. */
 function registry(options: ProjectStoreOptions, write: boolean): DatabaseSync | undefined {

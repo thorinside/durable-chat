@@ -183,6 +183,14 @@ and [ACP stable v1 schema, schema-v1.33.0](https://github.com/agentclientprotoco
 The schema release number is **not** the ACP wire version or an ACP SDK version;
 no SDK dependency was added.
 
+## Explicit offline project-store maintenance
+
+`dchat project recover --launch-id <uuid>` uses an existing protected local receipt and its recorded store identity. For historical failures without a local receipt, an owner may explicitly select an existing store with `--store <absolute-canonical-path>`, optionally pinning `--expected-identity <dev:ino:birthtimeMs>`. See CLI help and `src/project-recover.ts` for the accepted selectors and result contract. This is local owner maintenance, not an agent tool or a remote authorization grant.
+
+Recovery requires native ownership/coordinator leases and exclusive SQLite access. Live readers/writers, unsafe paths, changed file identities and unresolved managed-host generations block it. SQLite checkpoints committed WAL history and manages WAL/SHM cleanup; the command does not delete those files or weaken ordinary inspection's sidecar rejection. Only exact, proven-stale native PID metadata may be removed. Do not manually delete SQLite lease files or sidecars to bypass a rejection.
+
+The versioned result distinguishes physical checkpoint completion from authoritative state validation. An explicit store selector never claims validated: missing proof remains unknown and known binding conflicts block validation. An existing receipt can report validated only when the normal inspector, registered identity and original external seed proof agree; missing original proof remains unknown. No result proves model/configuration readiness. Recovery never starts Main, resumes jobs, seeds context, approves configuration or resends a launch. It does not rewrite old outcomes; any subsequent launch requires a **new, explicitly authorized request**. Unresolved host ownership must be handled by its supervisor, not by this command.
+
 ## Owner-local project launch discovery
 
 Use `dchat launches list` to find local launch and request IDs, historical

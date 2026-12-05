@@ -1,3 +1,4 @@
+import { projectHostDiagnosticWriter, projectHostShutdown, projectHostSignals } from "./project-host-shutdown.ts";
 import { openRuntime } from "./harness.ts";
 import { resolveConfig } from "./config.ts";
 import { readMcpServers } from "./mcp.ts";
@@ -69,6 +70,7 @@ export async function hostProject(id: string): Promise<void> {
 	return journalLaunchAttempt(context, () => runProjectHost(id, context));
 }
 async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>): Promise<void> {
+	const report = projectHostDiagnosticWriter(process.stderr, { launchId: id, pid: process.pid });
 	const receipt = verifyProjectHostReceipt(id);
 	Object.assign(context, { paths: { cwd: receipt.cwd, storePath: receipt.storePath } });
 	const original = { ...process.env };
@@ -84,17 +86,16 @@ async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>):
 	const reporter = reporting ? createHerdrReporter(reporting) : undefined;
 	const done = new AbortController();
 	let detachReporter: (() => void) | undefined;
-	let closing: Promise<void> | undefined;
-	const close = () => {
-		closing ??= (async () => {
-			detachReporter?.();
-			try { await runtime.close(); }
-			finally { try { await reporter?.close(); } finally { done.abort(); } }
-		})();
-		return closing;
-	};
-	const signal = () => { void close(); };
-	for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(name, signal);
+	const shutdown = projectHostShutdown({
+		stop: () => { done.abort(); },
+		close: async () => {
+			try { detachReporter?.(); } catch { /* Optional observer must not prevent runtime cleanup. */ }
+			try { await runtime.close(); } finally { await reporter?.close(); }
+		},
+		exit: (code) => process.exit(code),
+		report,
+	});
+	const finishShutdown = projectHostSignals(shutdown);
 	try {
 		const owner = runtime.projectLaunch.hint();
 		if (runtime.acpError || !owner) return launchError("projectLaunchInterrupted");
@@ -109,8 +110,7 @@ async function runProjectHost(id: string, context: Partial<LaunchJournalEvent>):
 		// The signal handler closes/checkpoints the runtime, causing the graph to settle/close.
 		await followJobs(runtime, { follow: true, signal: done.signal });
 	} finally {
-		for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(name, signal);
-		await close();
+		await finishShutdown();
 	}
 }
 export { loadProjectReceipt };
