@@ -7,7 +7,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
-import { backgroundLine, formatEntry, formatLive, shortenHome } from "../src/tui/format.ts";
+import { formatEntry, formatLive, shortenHome } from "../src/tui/format.ts";
 
 test("terminal paths use a home-relative directory only for home and its descendants", () => {
 	const home = join(dirname(homedir()), "test-user");
@@ -26,24 +26,6 @@ function entry(kind: string, model: EntryRecord["model"]): EntryRecord {
 function plain(lines: string[]): string {
 	return lines.map((line) => stripVTControlCharacters(line).trimEnd()).join("\n");
 }
-
-test("row backgrounds survive nested style resets, fill padding, and reset before the neighboring pane", () => {
-	const rendered = backgroundLine("a\x1b[0mb\x1b[49mc\x1b[md", 8, 16);
-	let background: number | undefined;
-	let text = "";
-	for (const match of rendered.matchAll(/\x1b\[([0-9;]*)m|([^\x1b]+)/g)) {
-		if (match[1] !== undefined) {
-			const codes = match[1].length === 0 ? [0] : match[1].split(";").map(Number);
-			if (codes[0] === 48 && codes[1] === 5) background = codes[2];
-			else if (codes.includes(0) || codes.includes(49)) background = undefined;
-		} else {
-			assert.equal(background, 16);
-			text += match[2];
-		}
-	}
-	assert.equal(text, "abcd    ");
-	assert.equal(background, undefined);
-});
 
 test("live formatting shows only in-flight tools, not completed duplicates", () => {
 	const lines = formatLive({

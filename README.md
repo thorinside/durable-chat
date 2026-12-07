@@ -611,6 +611,11 @@ the summary placement. A short conversation, or one with no selectable old prefi
 
 ## TUI
 
+The dashboard uses your terminal profile’s default background and text color, in both
+light and dark profiles. Speaker labels, links, and statuses retain semantic colors;
+selection and the draft cursor use reverse video. No OS appearance detection or
+additional theme setting is needed.
+
 The default interface is a three-pane dashboard: jobs on the left, the selected conversation in the
 middle, and live context on the right. The composer sends to `main` by default; open a job to target it.
 
