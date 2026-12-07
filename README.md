@@ -11,14 +11,13 @@ Built on `@earendil-works/pi-durable` 1.5.2 (SQLite storage), `pi-ai`, `pi-schem
 
 Maintainer overview: [docs/HANDOFF.md](docs/HANDOFF.md).
 Release process: [docs/RELEASING.md](docs/RELEASING.md).
-1.2.1 release notes: [docs/releases/1.2.1.md](docs/releases/1.2.1.md).
+1.2.2 release notes: [docs/releases/1.2.2.md](docs/releases/1.2.2.md).
 
 ## Install and run
 
 Requires Node >= 22.19 (developed on Node 26).
 
-Install the registry-published version from [npm](https://www.npmjs.com/package/durable-chat)
-(1.2.1 npm publication is deferred, so this may install an older version):
+Install the registry-published version from [npm](https://www.npmjs.com/package/durable-chat):
 
 ```sh
 npm install -g durable-chat
@@ -26,10 +25,13 @@ dchat help
 dchat --provider faux --no-mcp ask "hello"  # offline; no model account required
 ```
 
-For 1.2.1, install the reviewed archive from the [GitHub release](https://github.com/thorinside/durable-chat/releases/tag/v1.2.1):
+Check `npm view durable-chat version` for the current registry version. The terminal-native
+theme fix requires 1.2.2 or later; 1.2.1 does not include it. Once the
+[1.2.2 GitHub release](https://github.com/thorinside/durable-chat/releases/tag/v1.2.2)
+is available, its reviewed archive is an alternative if your registry still serves an older version:
 
 ```sh
-npm install --global https://github.com/thorinside/durable-chat/releases/download/v1.2.1/durable-chat-1.2.1.tgz
+npm install --global https://github.com/thorinside/durable-chat/releases/download/v1.2.2/durable-chat-1.2.2.tgz
 ```
 
 For a source checkout:
