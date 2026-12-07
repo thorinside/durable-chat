@@ -25,7 +25,7 @@ import {
 } from "../jobs.ts";
 import type { AnyTaskRecord } from "../format.ts";
 import { buildJobRows, clampScroll, filterJobs, moveSelection, reconcileJobSelection, targetLabel, type Focus, type JobRow, type Target, type UiMode } from "./state.ts";
-import { transcriptLine, type TranscriptLine, backgroundLine, bold, dim, fg, padLines, shortenHome, statusText, usageTotals, ACCENT, BORDER, COMPOSER_BG, GREEN, MUTED, RED, TEXT, TRANSCRIPT_BG, YELLOW } from "./format.ts";
+import { transcriptLine, type TranscriptLine, bold, dim, fg, padLines, shortenHome, statusText, usageTotals, ACCENT, BORDER, GREEN, MUTED, RED, YELLOW } from "./format.ts";
 import { attachmentLabel, createImagePaster, MAX_ATTACHMENTS, type ImageAttachment, type ImagePaster } from "../images.ts";
 import { compactionLimit, contextPercent, formatTokenCount } from "../context-usage.ts";
 import { Transcript } from "./transcript.ts";
@@ -1200,8 +1200,7 @@ export class Dashboard implements Component {
 		const { jobsWidth, transcriptWidth, contextWidth } = this.paneWidths(width);
 		const jobs = jobsWidth > 0 ? padLines(this.renderJobs(jobsWidth, height), height, jobsWidth) : [];
 		const rows = this.renderTranscript(transcriptWidth, height);
-		const transcript = padLines(rows.map((line) => line.text), height, transcriptWidth)
-			.map((line) => backgroundLine(line, transcriptWidth, TRANSCRIPT_BG));
+		const transcript = padLines(rows.map((line) => line.text), height, transcriptWidth);
 		if (this.state.mode === "chat") {
 			this.selection.update({ x: jobsWidth > 0 ? jobsWidth + 1 : 0, y: 2 + PANE_HEADING_ROWS, width: transcriptWidth, lines: transcript.slice(PANE_HEADING_ROWS), copyBounds: rows.slice(PANE_HEADING_ROWS), source: this.current });
 			transcript.splice(PANE_HEADING_ROWS, height - PANE_HEADING_ROWS, ...this.selection.lines());
@@ -1238,7 +1237,7 @@ export class Dashboard implements Component {
 			const origin = row.fork === undefined ? "" : `↳ ${row.fork.jobId === undefined ? "main" : `#${row.fork.jobId}`} · `;
 			const labels = row.tags?.length ? `[${row.tags.join(", ")}] ` : "";
 			const brief = truncateToWidth(`${labels}${origin}${row.brief.replace(/\s+/g, " ")}`, briefWidth, "…");
-			content.push(selected ? `   ${fg(brief, TEXT)}` : dim(`   ${brief}`));
+			content.push(selected ? `   ${brief}` : dim(`   ${brief}`));
 		}
 		const start = this.jobsOffset(height);
 		if (this.jobsScroll !== undefined) this.jobsScroll = start;
@@ -1381,7 +1380,7 @@ export class Dashboard implements Component {
 		const rendered = this.input.render(inner, maxContentRows);
 		return rendered.map((line, index) => {
 			const label = index === 1 ? fg(prefix, active ? ACCENT : MUTED) : " ".repeat(visibleWidth(prefix));
-			return backgroundLine(`${label}${line}`, width, COMPOSER_BG);
+			return truncateToWidth(`${label}${line}`, width, "", true);
 		});
 	}
 

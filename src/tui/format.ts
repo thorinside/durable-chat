@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { isAbsolute, relative, sep } from "node:path";
-import { backgroundAnsi, indexedColor, styleText, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { indexedColor, styleText, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { MarkdownTheme, TextAttributes } from "@earendil-works/pi-tui";
 import type { EntryRecord, UsageState } from "@earendil-works/pi-durable";
 import { formatDuration } from "../format.ts";
@@ -22,27 +22,17 @@ export const YELLOW = 214;
 export const RED = 203;
 export const MUTED = 245;
 export const BORDER = 240;
-export const TEXT = 250;
-export const COMPOSER_BG = 235;
-export const TRANSCRIPT_BG = 16;
 
 export function fg(text: string, color: number, attributes: TextAttributes = {}): string {
 	return styleText(text, { fg: indexedColor(color), ...attributes }, MODE);
 }
 
-/** Fill the entire row and keep its background through nested Markdown/Input resets. */
-export function backgroundLine(text: string, width: number, color: number): string {
-	const background = backgroundAnsi(indexedColor(color), MODE);
-	const line = truncateToWidth(text, width, "", true).replace(/\x1b\[(?:0|49)?m/g, (reset) => reset + background);
-	return styleText(line, { bg: indexedColor(color) }, MODE);
-}
-
 export function dim(text: string): string {
-	return fg(text, MUTED, { dim: true });
+	return styleText(text, { dim: true }, MODE);
 }
 
 export function bold(text: string): string {
-	return fg(text, TEXT, { bold: true });
+	return styleText(text, { bold: true }, MODE);
 }
 
 export function statusColor(status: string): number {
@@ -95,11 +85,11 @@ const TRANSCRIPT_MARKDOWN_THEME: MarkdownTheme = {
 	// The transcript already has a speaker gutter; don't add the toolkit's two
 	// decorative code columns on top of source indentation (or copy them out).
 	codeBlockIndent: "",
-	heading: (text) => fg(text, TEXT),
+	heading: (text) => text,
 	link: (text) => fg(text, ACCENT),
 	linkUrl: dim,
 	code: (text) => fg(text, ACCENT),
-	codeBlock: (text) => fg(text, TEXT),
+	codeBlock: (text) => text,
 	codeBlockBorder: dim,
 	quote: dim,
 	quoteBorder: dim,
@@ -120,7 +110,9 @@ export function transcriptLine(text: string, copyStart = 0): TranscriptLine {
 
 function prefixLines(text: string, prefix: string, width: number, color: number): TranscriptLine[] {
 	const inner = Math.max(1, width - visibleWidth(prefix));
-	const rendered = renderCopyableMarkdown(text, inner, TRANSCRIPT_MARKDOWN_THEME, { color: (value) => fg(value, color) });
+	// Color the speaker gutter, not the prose. Ordinary text and code use the
+	// terminal profile’s foreground/background, including in light terminals.
+	const rendered = renderCopyableMarkdown(text, inner, TRANSCRIPT_MARKDOWN_THEME, {});
 	const lines = rendered.length === 0 ? [{ text: "" }] : rendered;
 	const gutter = visibleWidth(prefix);
 	const pad = " ".repeat(gutter);
