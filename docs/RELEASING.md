@@ -87,14 +87,21 @@ intended owner and can register the name. Do not assume a GitHub username is
 also an npm username. Enable account 2FA or configure a narrowly scoped trusted
 publisher through the account owner's normal flow; never put tokens in Git.
 
-After explicit account/ownership verification, publish the **same tested
-archive**, avoiding unreviewed lifecycle scripts:
+Set and commit the new version first (`npm version <version> --no-git-tag-version
+--ignore-scripts` updates both manifests). Then run from a clean public checkout:
 
 ```sh
-npm publish ./durable-chat-1.0.0.tgz --access public --ignore-scripts \
-  --registry=https://registry.npmjs.org
-npm view durable-chat@1.0.0 dist.integrity --registry=https://registry.npmjs.org
+npm run release:npm -- prepare
+# Review the printed tarball, check SHA256SUMS, and wait for release CI.
+# Sign in to npm as a listed package maintainer if needed: npm login
+npm run release:npm -- publish /path/printed/by/prepare
 ```
+
+`prepare` runs the local checks and retains the exact tarball installed by the
+package smoke test. It does not publish. `publish` requires the same clean commit,
+verifies the archive and npm maintainer, publishes to the public registry without
+lifecycle scripts, and checks the registry's integrity against the tested archive.
+Neither command bumps a version, tags, pushes, or opens a GitHub release.
 
 Versions are immutable. Do not publish a replacement under an unintended scope.
 If authentication or ownership is unavailable, report that blocker and keep the

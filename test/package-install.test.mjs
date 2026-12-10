@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -28,7 +28,9 @@ test("the published archive installs built JavaScript and both binaries run dura
 		const run = (command, args, cwd = dir) => execFileSync(command, args, {
 			cwd, env, encoding: "utf8", timeout: 90_000, stdio: ["ignore", "pipe", "pipe"],
 		});
-		const result = JSON.parse(run(npm, ["pack", "--ignore-scripts", "--json", "--pack-destination", dir], root));
+		// The release command retains the exact tarball that this smoke test installs.
+		const archiveDir = resolve(process.env.DCHAT_PACKAGE_OUTPUT_DIR ?? dir);
+		const result = JSON.parse(run(npm, ["pack", "--ignore-scripts", "--json", "--pack-destination", archiveDir], root));
 		const pack = (Array.isArray(result) ? result : Object.values(result))[0];
 		const paths = pack.files.map((file) => file.path);
 		for (const required of ["dist/cli.js", "dist/harness.js", "dist/tui/main.js", "dist/agent-status.js", "dist/herdr-core.js", "LICENSE", "LICENSES/pi-MIT.txt", "LICENSES/mcp-sdk-MIT.txt", "LICENSES/typebox-MIT.txt", "LICENSES/yaml-ISC.txt", "THIRD_PARTY_NOTICES.md", "README.md", "package.json"]) {
@@ -38,11 +40,13 @@ test("the published archive installs built JavaScript and both binaries run dura
 			assert.match(path, /^(dist\/[a-z/-]+\.js|LICENSE|LICENSES\/[a-zA-Z-]+\.txt|THIRD_PARTY_NOTICES\.md|README\.md|package\.json)$/);
 		}
 		writeFileSync(join(dir, "package.json"), '{"private":true}\n');
-		run(npm, ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--package-lock=false", join(dir, pack.filename)]);
+		run(npm, ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--package-lock=false", join(archiveDir, pack.filename)]);
 		const installed = join(dir, "node_modules", "durable-chat");
 		const metadata = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
 		assert.deepEqual(metadata.bin, { dchat: "./dist/cli.js", "durable-chat": "./dist/cli.js" });
 		assert.equal(metadata.license, "MIT");
+		assert.equal(metadata.name, "durable-chat");
+		assert.equal(metadata.version, JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version);
 		const { MAX_JOB_INPUT_CHARS, normalizeBrief } = await import(pathToFileURL(join(installed, "dist/job-input.js")).href);
 		const { createTaskExtension } = await import(pathToFileURL(join(installed, "dist/tool.js")).href);
 		assert.equal(MAX_JOB_INPUT_CHARS, 65_536);
