@@ -251,7 +251,7 @@ function projectFixture(t: TestContext, alteredSeed?: { launchId?: string; inten
 	f.writer.exec("CREATE TABLE durable_schema(singleton INTEGER PRIMARY KEY,version INTEGER); CREATE TABLE conversations(id INTEGER PRIMARY KEY,record TEXT); CREATE TABLE tasks(status TEXT,record TEXT); CREATE TABLE documents(id INTEGER PRIMARY KEY,kind TEXT,scope_kind TEXT,retired_at INTEGER); CREATE TABLE document_revisions(document_id INTEGER,seq INTEGER,kind TEXT,version INTEGER,content TEXT)");
 	f.writer.prepare("INSERT INTO durable_schema VALUES(1,?)").run(CURRENT_SQLITE_SCHEMA_VERSION);
 	f.writer.exec(`INSERT INTO conversations VALUES(1,'{"id":1}')`);
-	f.writer.prepare("INSERT INTO documents VALUES(1,?,'session',NULL)").run(JSON.stringify("durable-chat.project-binding"));
+	f.writer.prepare("INSERT INTO documents VALUES(1,?,'session',NULL)").run("durable-chat.project-binding");
 	f.writer.prepare("INSERT INTO document_revisions VALUES(1,1,'base',1,?)").run(JSON.stringify({ target, launchId: seed.launchId, intentHash: seed.intentHash, ...alteredSeed }));
 	f.close();
 	const settled = new DatabaseSync(f.path); settled.prepare("SELECT name FROM sqlite_schema LIMIT 1").get(); settled.exec("PRAGMA wal_checkpoint(TRUNCATE)"); settled.close();

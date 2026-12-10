@@ -7,7 +7,7 @@ persisted agent conversations with a minimal covering tool set and the Substrate
 running while you keep chatting, survive process restarts, and can be inspected, continued, compacted,
 reset, or cancelled. A job can hand its remaining work to a successor job or back to the coordinator.
 
-Built on `@earendil-works/pi-durable` 1.5.2 (SQLite storage), `pi-ai`, `pi-schema`, and `pi-mcp`.
+Built on `@earendil-works/pi-durable` 1.9.0 (SQLite storage), `pi-ai`, `pi-schema`, and `pi-mcp`.
 
 Maintainer overview: [docs/HANDOFF.md](docs/HANDOFF.md).
 Release process: [docs/RELEASING.md](docs/RELEASING.md).
@@ -522,6 +522,7 @@ codemode: true                # scripts that call the conversation's tools
 # More than one provider can be configured; provider selects the active entry by name.
 # providers:
 #   codex: { kind: openai-codex, model: gpt-6.1-sol }
+#   gemini: { kind: google-ai-ultra, model: gemini-4-hydrogen }
 #   local: { kind: local, model: nemotron-bolt, baseUrl: http://127.0.0.1:1234/v1, contextWindow: 131072 }
 store: ~/.local/share/durable-chat/store.sqlite
 mcp:
@@ -548,6 +549,28 @@ It reads the OAuth credential already stored by pi at `~/.pi/agent/auth.json` (o
 `DURABLE_AUTH_FILE`) and refreshes it in place. If that file has no `openai-codex` credential, sign in
 with `pi` first. This is a subscription quota path, not `OPENAI_API_KEY`; never copy the token into this
 repository.
+
+### Google AI Ultra subscription
+
+`google-ai-ultra` uses your subscription allowance, not `GEMINI_API_KEY`. Google approves OAuth
+clients per app; Durable Chat does not ship a Google client and cannot reuse Pi's client or sign-in.
+Obtain a Google `Desktop app` OAuth client approved for Durable Chat's AI Ultra access, then set
+`DURABLE_GOOGLE_AI_ULTRA_CLIENT_ID` and `DURABLE_GOOGLE_AI_ULTRA_CLIENT_SECRET` in the environment
+for both sign-in and runtime. This is for direct launches; managed project hosts strip these
+variables. See [Google's connection guide](https://ai.dev/connect).
+
+```sh
+durable-chat auth login google-ai-ultra
+durable-chat config set provider google-ai-ultra
+durable-chat config set model gemini-4-hydrogen
+```
+
+Open the sign-in link with the Google account that has AI Ultra. Durable Chat refreshes the grant
+in its own `google-ai-ultra-auth.json` under `$XDG_CONFIG_HOME/durable-chat` (default
+`~/.config/durable-chat`). Keep the file private; it contains the grant and its signing key.
+Google ends the sign-in after seven days; rerun the login command when that happens. Requests follow
+Google's [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services), so Google
+may log and review prompts and responses.
 
 ### OpenAI API key and local servers
 

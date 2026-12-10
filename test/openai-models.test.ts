@@ -271,8 +271,7 @@ for (const aliases of [false, true]) {
 					assert.deepEqual(requests[0].prompt_cache_options, { ttl: "30m" });
 					assert.equal(requests[0].prompt_cache_retention, undefined);
 				} else {
-					// Pi's Codex transport keeps the initial instructions outside input (also upstream).
-					assert.equal(requests[0].instructions, context.systemPrompt);
+					assert.ok(requests[0].input.some((item: any) => item.role === "developer" && item.content === context.systemPrompt));
 					assert.equal(requests[0].reasoning.effort, "low");
 				}
 				// Real agent transcripts record the native effort used for historical responses.
@@ -298,7 +297,6 @@ for (const aliases of [false, true]) {
 					assert.equal(requests[1].reasoning.effort, "medium");
 					assert.deepEqual(replay.filter((item: any) => item.type === "configuration_update").map((item: any) => item.reasoning.effort), ["low", "max"]);
 				} else {
-					assert.equal(requests[1].instructions, requests[0].instructions);
 					assert.equal(requests[1].reasoning.effort, "max");
 				}
 				// No effort override must omit reasoning instead of falling back to generic none.

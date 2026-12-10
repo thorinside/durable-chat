@@ -304,7 +304,7 @@ export const JobTask = defineTask<JobInput, JobState, JobResult>({
 			let delivered = false;
 			await runtime.commit(async (tx) => {
 				try {
-					await main.submit(tx, {
+					await main.admit(tx, {
 						type: "input",
 						content,
 						whenBusy: "followUp",
@@ -426,7 +426,7 @@ export const JobTask = defineTask<JobInput, JobState, JobResult>({
 			await runtime.commit(async (tx) => {
 				if (main !== undefined) {
 					try {
-						await main.submit(tx, { type: "write", entry });
+						await main.admit(tx, { type: "write", entry });
 					} catch (error) {
 						runtime.report(error);
 					}
@@ -493,7 +493,7 @@ export const JobTask = defineTask<JobInput, JobState, JobResult>({
 			await runtime.commit(async (tx) => {
 				if (main !== undefined) {
 					try {
-						await main.submit(tx, continueMain
+						await main.admit(tx, continueMain
 							? {
 								type: "input",
 								content: `[host] ${text}`,
@@ -563,7 +563,7 @@ export const JobTask = defineTask<JobInput, JobState, JobResult>({
 		await runtime.commit(async (tx) => {
 			if (main !== undefined) {
 				try {
-					await main.submit(tx, continueMain
+					await main.admit(tx, continueMain
 						? {
 							type: "input",
 							content: `[host] ${text}`,

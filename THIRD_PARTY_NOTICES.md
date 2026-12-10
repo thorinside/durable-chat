@@ -6,9 +6,9 @@ are bundled into the durable-chat npm archive; npm installs them separately.
 
 ## Pi / Pi Durable
 
-The actual dependency is **@earendil-works/pi-durable 1.5.2**, not "PyDurable".
+The actual dependency is **@earendil-works/pi-durable 1.9.0**, not "PyDurable".
 It and the direct @earendil-works/chord, pi-ai, pi-codemode, pi-coding-agent,
-pi-mcp, pi-schema and pi-tui 1.5.2 dependencies declare MIT in their published
+pi-mcp, pi-schema and pi-tui 1.9.0 dependencies declare MIT in their published
 package metadata.
 
 Upstream: https://github.com/earendil-works/pi

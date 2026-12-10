@@ -261,6 +261,7 @@ export function printHelp(command: "main" | "jobs" = "main"): void {
 	line("durable-chat project recover --launch-id <uuid>  explicit offline WAL maintenance using a local receipt");
 	line("  or --store <canonical-path> [--expected-identity <dev:ino:birthtimeMs>]  owner-selected historical store; launch eligibility remains unknown");
 	line("  Never starts Main or retries a launch; live/uncertain ownership blocks recovery.");
+	line("durable-chat auth login google-ai-ultra   sign in with your Google AI Ultra subscription");
 	line("durable-chat state fork          fork the selected state into this folder (--store selects a source)");
 	line("durable-chat config ...          path/show/keys/init/edit/get/set/unset");
 	line("");

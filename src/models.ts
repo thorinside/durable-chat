@@ -1,6 +1,6 @@
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { ModelRef } from "@earendil-works/pi-durable";
-import type { ProviderEntry, ResolvedConfig } from "./config.ts";
+import { PROVIDER_DEFAULT_MODELS, type ProviderEntry, type ResolvedConfig } from "./config.ts";
 
 export type RuntimeNotice = { text: string; error?: boolean };
 /** `lookup` is the unambiguous key when two providers list the same model ID. */
@@ -14,7 +14,7 @@ type ChoiceValues = Pick<ProviderEntry, "name" | "kind" | "model" | "baseUrl" | 
 
 /** Providers that build their own catalog need a model name; the offline one has a fixed ID. */
 export function defaultModelId(entry: ProviderEntry): string {
-	return entry.model ?? (entry.kind === "openai-codex" ? "gpt-6.1-sol" : entry.kind === "faux" ? "faux-1" : "model");
+	return entry.model ?? PROVIDER_DEFAULT_MODELS[entry.kind] ?? "model";
 }
 
 /** Catalog browsing never refreshes OAuth or sends a generation request. */

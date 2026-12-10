@@ -323,7 +323,7 @@ export async function queueJobSteering(
 				|| (current.state.checkpoint as JobState).phase !== "run") throw new Error(`Job #${id} is no longer running.`);
 			const link = await tx.doc(JobLink, id as TaskId);
 			// The job cannot finish between admission and recording the submission it must rejoin.
-			await conversation.submit(tx, { ...draft, requestId, whenIdle: "reject" });
+			await conversation.admit(tx, { ...draft, requestId, whenIdle: "reject" });
 			link.steering = { requestId, message: draft.content };
 		}, context);
 	} catch (error) {

@@ -251,7 +251,7 @@ export async function connectMcp(options: {
 				const selected = wantedTools.length === 0 ? tools.slice(0, 20) : tools.filter((tool) => wantedTools.includes(tool.name));
 				registrations = directTools(client, name, selected, timeoutMs, options.redactErrors);
 			}
-			extensions.push(defineExtension({ name: extensionName, tools: registrations }));
+			extensions.push(defineExtension({ name: extensionName, namespace: { name: "mcp", description: "Tools from configured MCP servers." }, tools: registrations }));
 		}
 
 	} catch (error) {

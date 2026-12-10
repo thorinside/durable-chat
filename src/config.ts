@@ -4,9 +4,14 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml, parseDocument } from "yaml";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 
-export type ProviderKind = "faux" | "openai" | "local" | "openai-codex";
+const KINDS = ["faux", "openai", "local", "openai-codex", "google-ai-ultra"] as const;
+export type ProviderKind = typeof KINDS[number];
 
-const KINDS: readonly ProviderKind[] = ["faux", "openai", "local", "openai-codex"];
+export const PROVIDER_DEFAULT_MODELS: Partial<Record<ProviderKind, string>> = {
+	faux: "faux-1",
+	"openai-codex": "gpt-6.1-sol",
+	"google-ai-ultra": "gemini-4-hydrogen",
+};
 
 /** One configured provider. Values inherit the flat keys, then the environment still wins. */
 export type ProviderEntry = {
@@ -352,7 +357,7 @@ export function resolveConfig(overrides: ConfigOverrides = {}, env: NodeJS.Proce
 			?? (KINDS.includes(name as ProviderKind) ? name as ProviderKind : rawEntry.baseUrl !== undefined ? "local" : flatKind!);
 		const isActive = name === (activeName ?? flatKind!);
 		const model = (isActive ? overrides.model ?? envText("DURABLE_MODEL_ID") ?? envText("PI_MODEL_ID") : undefined)
-			?? (rawEntry.model as string | undefined) ?? raw.model ?? (kind === "openai-codex" ? "gpt-6.1-sol" : undefined);
+			?? (rawEntry.model as string | undefined) ?? raw.model ?? (kind === "faux" ? undefined : PROVIDER_DEFAULT_MODELS[kind]);
 		const baseUrl = envBaseUrl ?? (rawEntry.baseUrl as string | undefined) ?? raw.baseUrl;
 		const apiKeyEnv = env.DURABLE_API_KEY_ENV ?? (rawEntry.apiKeyEnv as string | undefined) ?? raw.apiKeyEnv;
 		const apiKey = (isActive ? env.DURABLE_API_KEY : undefined) ?? (apiKeyEnv === undefined ? undefined : env[apiKeyEnv]);
@@ -364,7 +369,7 @@ export function resolveConfig(overrides: ConfigOverrides = {}, env: NodeJS.Proce
 		if (kind === "local" && (baseUrl === undefined || model === undefined || model === "")) {
 			throw new Error(`provider "${name}": the local provider needs baseUrl and model (${activeFile.path}).`);
 		}
-		if ((kind === "openai" || kind === "openai-codex") && (model === undefined || model === "")) {
+		if (kind !== "faux" && kind !== "local" && (model === undefined || model === "")) {
 			throw new Error(`provider "${name}": the ${kind} provider needs a model (${activeFile.path}).`);
 		}
 		return {
@@ -459,6 +464,7 @@ contextPanel: true
 # each entry inherits the values above for keys it does not set. Entry names are provider ids.
 # providers:
 #   codex: { kind: openai-codex, model: gpt-6.1-sol }
+#   gemini: { kind: google-ai-ultra, model: gemini-4-hydrogen }
 #   ollama: { model: llama3, baseUrl: http://127.0.0.1:11434/v1, contextWindow: 131072 }
 store: ~/.local/share/durable-chat/store.sqlite
 mcp:

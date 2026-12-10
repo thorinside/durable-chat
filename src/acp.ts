@@ -759,7 +759,7 @@ export async function serveMain(
 					submissionId =
 						existing?.submission ??
 						Number(
-							await runtime.root.submit(tx, {
+							await runtime.root.admit(tx, {
 								type: "input",
 								content: origin ? agentMessageInput(origin, content) : content,
 								whenBusy: "followUp",

@@ -70,7 +70,7 @@ export const ReminderTask = defineTask<Reminder, { phase: "sleep" | "deliver" },
 				if (reminder !== undefined) {
 					// Admission, removal, and the terminal receipt are one durable transaction.
 					// followUp uses Main's inbox: never start a competing model turn or interrupt a tool.
-					await main.submit(tx, {
+					await main.admit(tx, {
 						type: "input", whenBusy: "followUp", requestId: `reminder:${task.id}`,
 						content: `[host reminder #${task.id}; scheduled ${new Date(reminder.at).toISOString()}] ${reminder.message}`,
 						entry: { kind: "app.reminder", data: { id: Number(task.id), ...reminder } },

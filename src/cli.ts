@@ -36,6 +36,7 @@ import { recoverProjectStore } from "./project-recover.ts";
 import { JOURNAL_PROTOCOL, journalLaunchAttempt, recordLaunchJournal } from "./project-launch-journal.ts";
 import { listProjectLaunches } from "./project-launch-list.ts";
 import { describeLaunchJournal } from "./project-journal-append.ts";
+import { GOOGLE_ULTRA_LOGIN, loginGoogleUltra } from "./google-ai-ultra.ts";
 
 const OPTIONS = {
 	store: { type: "string" as const },
@@ -372,6 +373,27 @@ async function main(): Promise<void> {
 	}
 	if (values.local === true) throw new Error("--local is only supported by config commands.");
 	const sub = positionals[1];
+	if (command === "auth") {
+		if (sub !== "login" || positionals[2] !== "google-ai-ultra" || positionals.length !== 3
+			|| Object.values(values).some((value) => value !== undefined && value !== false)) throw new Error(`Usage: ${GOOGLE_ULTRA_LOGIN}`);
+		const rl = createInterface({ input: process.stdin, output: process.stderr });
+		const cancel = new AbortController();
+		rl.on("SIGINT", () => cancel.abort(new Error("Google AI Ultra sign-in canceled.")));
+		rl.on("close", () => cancel.abort(new Error("Google AI Ultra sign-in canceled.")));
+		try {
+			await loginGoogleUltra({
+				signal: cancel.signal,
+				prompt: (prompt) => rl.question(`${prompt.message}\n`, { signal: prompt.signal }),
+				notify: (event) => {
+					if (event.type === "auth_url") process.stderr.write(`Open this URL to sign in with Google:\n${event.url}\n`);
+					if (event.type === "info" || event.type === "progress") process.stderr.write(`${event.message}\n`);
+					if (event.type === "info") for (const link of event.links ?? []) process.stderr.write(`${link.url}\n`);
+				},
+			});
+			process.stdout.write("Google AI Ultra plan connected.\n");
+		} finally { rl.close(); }
+		return;
+	}
 	if (command === "state") {
 		if (sub !== "fork" || positionals.length !== 2) throw new Error("Usage: dchat state fork [--store <source.sqlite>]");
 		if (values.force === true) throw new Error("State forks never overwrite existing local state; --force is not supported.");

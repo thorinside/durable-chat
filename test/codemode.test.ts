@@ -39,7 +39,8 @@ test("main and jobs both get the codemode tool from the runtime", async (t) => {
 	assert.deepEqual(names(main), ["task", "fork", "reminder", "codemode"]);
 	const section = runtime.codemodeExtension!.sections!.find((section) => section.key === "codemode")!;
 	const prompt = (await section.render({ conversationId: runtime.root.id, agent: main, env: undefined, shown: {}, read: runtime.harness }, runtime.context))!;
-	assert.equal((prompt.match(/@minLength 1 @maxLength 65536/g) ?? []).length, 2);
+	assert.match(prompt, /tools\.task\(\)/);
+	assert.doesNotMatch(prompt, /tools\.fork\(\)/);
 	const offeredTask = main.tools.find((tool) => tool.name === "task")!;
 	const callableTask = main.callable.find((tool) => tool.name === "task")!;
 	assert.deepEqual(offeredTask.parameters, callableTask.parameters);

@@ -15,7 +15,7 @@ function nodeLine(node: TaskGraphNode): string {
 	const detail = state.status === "waiting"
 		? ` waiting on ${state.on.join(",")}`
 		: state.status === "sleeping"
-			? ` until ${new Date(state.until).toISOString().slice(11, 19)}`
+			? (state.until === undefined ? "" : ` until ${new Date(state.until).toISOString().slice(11, 19)}`)
 			: "";
 	const blocked = node.blocked === undefined ? "" : ` BLOCKED(${node.blocked})`;
 	return `#${node.id} ${node.kind} ${state.status}${detail}${blocked}`;

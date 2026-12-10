@@ -124,10 +124,19 @@ function saveReceipt(db: DatabaseSync, receipt: StoredReceipt, key: string): voi
 }
 function publicReceipt(receipt: StoredReceipt): LaunchReceipt { const { stagingPath: _stage, storeIdentity: _identity, ...result } = receipt; return result; }
 
+function documentKindEncoder(db: DatabaseSync): (kind: string) => string {
+	const schema = db.prepare("SELECT version FROM durable_schema WHERE singleton=1").get() as { version?: number } | undefined;
+	// Pi 1.9 migrates indexed document kinds from JSON literals (v2) to plain strings (v3).
+	// Inspect either representation without migrating the database or weakening the binding check.
+	if (schema?.version === 2) return (kind) => JSON.stringify(kind);
+	if (schema?.version === CURRENT_SQLITE_SCHEMA_VERSION) return (kind) => kind;
+	return launchError("projectLaunchStateIncompatible");
+}
+
 /** Same immutable binding/seed policy for a snapshot validator or an exclusively owned SQLite handle. */
 export function validateProjectDatabaseBinding(db: DatabaseSync, target: LaunchTarget, expectedSeed?: { launchId: string; intentHash: string }): boolean {
 	try {
-		const bound = db.prepare("SELECT r.kind,r.version,r.content FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind=? AND d.scope_kind='session' AND d.retired_at IS NULL ORDER BY r.seq DESC LIMIT 1").get(JSON.stringify("durable-chat.project-binding")) as { kind: string; version: number; content: string } | undefined;
+		const bound = db.prepare("SELECT r.kind,r.version,r.content FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind=? AND d.scope_kind='session' AND d.retired_at IS NULL ORDER BY r.seq DESC LIMIT 1").get(documentKindEncoder(db)("durable-chat.project-binding")) as { kind: string; version: number; content: string } | undefined;
 		if (bound) {
 			if (bound.kind !== "base" || bound.version !== 1) return launchError("projectLaunchStateIncompatible");
 			const value = JSON.parse(bound.content) as { target?: LaunchTarget; launchId?: string; intentHash?: string };
@@ -174,8 +183,7 @@ export function validateProjectDatabase(path: string, target: LaunchTarget, expe
 		// SQLite may create/rebuild WAL/SHM only inside this private snapshot, never beside the source.
 		db = new DatabaseSync(snapshot, { readOnly: true });
 		db.exec("BEGIN");
-		const schema = db.prepare("SELECT version FROM durable_schema WHERE singleton=1").get() as { version?: number } | undefined;
-		if (schema?.version !== CURRENT_SQLITE_SCHEMA_VERSION) return launchError("projectLaunchStateIncompatible");
+		const encodeKind = documentKindEncoder(db);
 		const root = db.prepare("SELECT record FROM conversations WHERE id=1").get() as { record?: string } | undefined;
 		if (!root?.record || JSON.parse(root.record).id !== 1) return launchError("projectLaunchStateIncompatible");
 		const registry = createRegistry();
@@ -186,7 +194,7 @@ export function validateProjectDatabase(path: string, target: LaunchTarget, expe
 			if (!definition || definition.version < task.version || (definition.version > task.version && !definition.migrate)) return launchError("projectLaunchStateIncompatible");
 		}
 		for (const token of [AgentDoc, InboxDoc, LiveDoc, ProviderDoc, UsageDoc, NestedCallDoc, PendingReminders, JobsIndex, JobLink, JobHandoffDoc, JobWorkspaceDoc, JobTags, RebootArchive]) {
-			const rows = db.prepare("SELECT r.version FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind=? AND d.retired_at IS NULL AND r.seq=(SELECT MAX(latest.seq) FROM document_revisions latest WHERE latest.document_id=d.id)").all(JSON.stringify(token.definition.kind)) as Array<{ version?: number }>;
+			const rows = db.prepare("SELECT r.version FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind=? AND d.retired_at IS NULL AND r.seq=(SELECT MAX(latest.seq) FROM document_revisions latest WHERE latest.document_id=d.id)").all(encodeKind(token.definition.kind)) as Array<{ version?: number }>;
 			if (rows.some((row) => typeof row.version !== "number" || row.version > token.definition.version || (row.version < token.definition.version && !token.definition.migrate))) return launchError("projectLaunchStateIncompatible");
 		}
 		validateProjectDatabaseBinding(db, target, expectedSeed);

@@ -53,12 +53,12 @@ function conversation(id: number, initial: string) {
 				async stop() { if (active !== undefined) listeners.delete(active); },
 			};
 		},
-		async submit(inputOrTx: { content: UserInput }, draftOrContext?: typeof drafts[number]) {
+		async submit(input: typeof drafts[number]) {
 			if (submitError !== undefined) throw submitError;
-			const input = "content" in inputOrTx ? inputOrTx : draftOrContext!;
 			drafts.push(input);
 			sent.push(input.content);
 		},
+		async admit(_tx: unknown, draft: typeof drafts[number]) { await this.submit(draft); },
 	};
 }
 

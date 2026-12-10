@@ -51,6 +51,12 @@ test("pre-feature explicitly configured local state is adopted without rewriting
 test("published seed recovery reuses its exact file/checkpoint; creator, selector and launch-ID conflicts reject", async (t) => {
 	const env = fixture(t), prepared = await prepareProjectTarget(env.value, snapshot(), env.options);
 	const inode = lstatSync(prepared.storePath).ino;
+	// Simulate a seed published by Durable Chat before Pi 1.9. Inspect it without migrating it.
+	const old = new DatabaseSync(prepared.storePath);
+	try {
+		old.exec("BEGIN; UPDATE documents SET kind=json_quote(kind), key_value=json_quote(key_value); UPDATE tasks SET kind=json_quote(kind); UPDATE submissions SET request_id=json_quote(request_id) WHERE request_id IS NOT NULL; UPDATE durable_schema SET version=2; COMMIT");
+	} finally { old.close(); }
+	const before = readFileSync(prepared.storePath);
 	const db = new DatabaseSync(join(env.options.registryDir, "registry.sqlite"));
 	try {
 		const row = db.prepare("SELECT data FROM receipts WHERE launchId=?").get(prepared.launchId) as { data: string };
@@ -63,6 +69,7 @@ test("published seed recovery reuses its exact file/checkpoint; creator, selecto
 	assert.deepEqual(recovered.checkpoint, prepared.checkpoint);
 	assert.equal(lstatSync(recovered.storePath).ino, inode);
 	assert.deepEqual(verifyProjectHostReceipt(prepared.launchId, env.options), recovered);
+	assert.deepEqual(readFileSync(prepared.storePath), before);
 	for (const changed of [{ ...env.value, creator: { kind: "apiKey", id: randomUUID() } }, { ...env.value, requestId: randomUUID() }, { ...env.value, target: { ...env.target, routeRevision: "other" } }]) await assert.rejects(prepareProjectTarget(changed as LaunchIntent, undefined, env.options), /conflicts/);
 });
 
@@ -88,7 +95,7 @@ test("incompatible document versions and stale completed cutoffs fail before ope
 	} finally { await h.close(context); }
 	const prepared = await prepareProjectTarget(env.value, snapshot(), env.options);
 	const db = new DatabaseSync(prepared.storePath);
-	try { db.prepare("UPDATE document_revisions SET version=999 WHERE document_id IN (SELECT id FROM documents WHERE kind=?)").run(JSON.stringify("pi.live")); }
+	try { db.prepare("UPDATE document_revisions SET version=999 WHERE document_id IN (SELECT id FROM documents WHERE kind=?)").run("pi.live"); }
 	finally { db.close(); }
 	assert.throws(() => inspectProjectTarget(env.target, env.options), /newer|corrupt/);
 });
@@ -138,7 +145,7 @@ test("a valid but unrelated published database cannot satisfy a preparing receip
 	const env = fixture(t), receipt = await prepareProjectTarget(env.value, snapshot(), env.options);
 	const store = new DatabaseSync(receipt.storePath);
 	try {
-		store.prepare("UPDATE document_revisions SET content=json_set(content,'$.launchId',?) WHERE document_id IN (SELECT id FROM documents WHERE kind=?)").run(randomUUID(), JSON.stringify("durable-chat.project-binding"));
+		store.prepare("UPDATE document_revisions SET content=json_set(content,'$.launchId',?) WHERE document_id IN (SELECT id FROM documents WHERE kind=?)").run(randomUUID(), "durable-chat.project-binding");
 	} finally { store.close(); }
 	const db = new DatabaseSync(join(env.options.registryDir, "registry.sqlite"));
 	try {
