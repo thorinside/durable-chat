@@ -7,7 +7,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
  * Never load the user's models.json, auth.json or catalog cache through ModelRuntime.
  * Request credentials remain owned by durable-chat's PiAuthStore.
  */
-export function createOpenAiCatalog(options: { catalogBaseUrl?: string; modelsStore?: ModelsStore } = {}) {
+export function createPiCatalog(options: { catalogBaseUrl?: string; modelsStore?: ModelsStore } = {}) {
 	const source = ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(),
 		modelsPath: null,
@@ -45,7 +45,7 @@ export function createOpenAiCatalog(options: { catalogBaseUrl?: string; modelsSt
 	};
 }
 
-let catalog: ReturnType<typeof createOpenAiCatalog> | undefined;
-export function openAiCatalog() {
-	return catalog ??= createOpenAiCatalog();
+let catalog: ReturnType<typeof createPiCatalog> | undefined;
+export function piCatalog() {
+	return catalog ??= createPiCatalog();
 }

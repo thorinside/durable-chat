@@ -32,8 +32,7 @@ import { JobHandoffTools } from "./handoff.ts";
 import { installRollbackSnapshot, rollbackSource } from "./rollback.ts";
 import { defaultModelId, modelChoices, selectModel, type ModelChoice, type ModelChoices } from "./models.ts";
 import { RebootArchive, rebootClosedStore } from "./reboot.ts";
-import { openAiCatalog } from "./openai-models.ts";
-import { googleUltraAuthStore, googleUltraProvider } from "./google-ai-ultra.ts";
+import { piCatalog } from "./pi-models.ts";
 import type { MainAccessPromptDecision, MainAccessPromptRequest } from "./main-agent.ts";
 
 type FauxResponder = ReturnType<typeof createFauxResponder>;
@@ -59,22 +58,19 @@ function registerProvider(models: MutableModels, provider: Provider, name: strin
 
 /** Every configured entry is registered on one catalog, so `/model` can list across providers. */
 export async function setupProviders(config: ResolvedConfig): Promise<ProviderSetup> {
-	const openAi = config.providers.filter((entry) => entry.kind === "openai-codex" || entry.kind === "openai");
-	const google = config.providers.filter((entry) => entry.kind === "google-ai-ultra");
-	const ultra = google.length === 0 ? undefined : googleUltraProvider();
-	const credentials = new PiAuthStore(undefined, new Map([...openAi, ...google].map((entry) => [entry.name, entry.kind])),
-		ultra && new Map([[ultra.id, googleUltraAuthStore()]]));
+	const authenticated = config.providers.filter((entry) => entry.kind === "openai-codex" || entry.kind === "openai" || entry.kind === "google-ai-ultra");
+	const credentials = new PiAuthStore(undefined, new Map(authenticated.map((entry) => [entry.name, entry.kind])));
 	const models = createModels({ credentials });
-	// Refresh OpenAI's canonical kinds before registering aliases and validating exact configured IDs.
-	const canonical = openAi.length === 0 ? new Map<string, Provider>() : await openAiCatalog().load(
-		new PiAuthStore(credentials.path), [...new Set(openAi.map((entry) => entry.kind))],
+	// Refresh canonical kinds before registering aliases and validating exact configured IDs.
+	const canonical = authenticated.length === 0 ? new Map<string, Provider>() : await piCatalog().load(
+		new PiAuthStore(credentials.path), [...new Set(authenticated.map((entry) => entry.kind))],
 	);
 	// Each faux entry gets its own offline instance, so a switch to another entry still reaches
 	// a scripted responder and lists its configured model.
 	const responders = new Map<string, FauxResponder>();
 	for (const entry of config.providers) {
 		if (entry.kind === "openai-codex" || entry.kind === "openai" || entry.kind === "google-ai-ultra") {
-			const provider = entry.kind === "google-ai-ultra" ? ultra! : canonical.get(entry.kind)!;
+			const provider = canonical.get(entry.kind)!;
 			registerProvider(models, provider, entry.name, config);
 			if (models.getModel(entry.name, defaultModelId(entry)) === undefined) {
 				throw new Error(`The ${provider.name} catalog does not list model "${entry.model}".`);

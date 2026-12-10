@@ -552,25 +552,18 @@ repository.
 
 ### Google AI Ultra subscription
 
-`google-ai-ultra` uses your subscription allowance, not `GEMINI_API_KEY`. Google approves OAuth
-clients per app; Durable Chat does not ship a Google client and cannot reuse Pi's client or sign-in.
-Obtain a Google `Desktop app` OAuth client approved for Durable Chat's AI Ultra access, then set
-`DURABLE_GOOGLE_AI_ULTRA_CLIENT_ID` and `DURABLE_GOOGLE_AI_ULTRA_CLIENT_SECRET` in the environment
-for both sign-in and runtime. This is for direct launches; managed project hosts strip these
-variables. See [Google's connection guide](https://ai.dev/connect).
+`google-ai-ultra` selects the Google subscription provider from Pi's model runtime, not the
+`GEMINI_API_KEY` provider. Like Codex, it uses the credential in `~/.pi/agent/auth.json` (override
+with `DURABLE_AUTH_FILE`) and writes refreshed credentials back to that file. Sign in or renew in
+Pi with `/login google-ai-ultra`; don't copy tokens into your config or repository.
 
 ```sh
-durable-chat auth login google-ai-ultra
-durable-chat config set provider google-ai-ultra
-durable-chat config set model gemini-4-hydrogen
+durable-chat --provider google-ai-ultra --model gemini-4-hydrogen
 ```
 
-Open the sign-in link with the Google account that has AI Ultra. Durable Chat refreshes the grant
-in its own `google-ai-ultra-auth.json` under `$XDG_CONFIG_HOME/durable-chat` (default
-`~/.config/durable-chat`). Keep the file private; it contains the grant and its signing key.
-Google ends the sign-in after seven days; rerun the login command when that happens. Requests follow
-Google's [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services), so Google
-may log and review prompts and responses.
+Google controls eligibility. [The pilot documentation](https://ai.dev/connect) lists Pi, not
+Durable Chat, and warns against using unlisted apps. The presence of this provider in dchat does not
+guarantee that Google authorizes or accepts requests from it.
 
 ### OpenAI API key and local servers
 

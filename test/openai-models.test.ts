@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { createOpenAiCatalog } from "../src/openai-models.ts";
+import { createPiCatalog } from "../src/pi-models.ts";
 import { resolveConfig } from "../src/config.ts";
 import { openRuntime, setupProviders } from "../src/harness.ts";
 
@@ -45,7 +45,7 @@ test("canonical remote catalogs preserve exact metadata, skip OAuth refresh, and
 		requests.push(provider);
 		return new Response(JSON.stringify([{ ...remote, provider, api: provider === "openai" ? "openai-responses" : "openai-codex-responses" }]), { headers });
 	});
-	const catalog = createOpenAiCatalog({ catalogBaseUrl: "https://catalog.invalid", modelsStore: new InMemoryModelsStore() });
+	const catalog = createPiCatalog({ catalogBaseUrl: "https://catalog.invalid", modelsStore: new InMemoryModelsStore() });
 	const providers = ["openai", "openai-codex"];
 	const first = await catalog.load(credentials, providers);
 	for (const provider of providers) {
@@ -71,7 +71,7 @@ test("canonical remote catalogs preserve exact metadata, skip OAuth refresh, and
 
 test("an unauthenticated provider never becomes configured merely by enabling remote discovery", async (t) => {
 	t.mock.method(globalThis, "fetch", async () => { throw new Error("No unauthenticated discovery expected"); });
-	const catalog = createOpenAiCatalog();
+	const catalog = createPiCatalog();
 	const providers = await catalog.load(new InMemoryCredentialStore(), ["openai-codex"]);
 	assert.ok(providers.get("openai-codex")!.getModels().length > 0);
 	assert.ok(!providers.get("openai-codex")!.getModels().some((model) => model.id === remote.id));

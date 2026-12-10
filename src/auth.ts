@@ -25,16 +25,11 @@ export class PiAuthStore implements CredentialStore {
 	readonly path: string;
 	private readonly chains = new Map<string, Promise<unknown>>();
 	private readonly providerIds: ReadonlyMap<string, string>;
-	private readonly isolated: ReadonlyMap<string, CredentialStore>;
 
-	constructor(
-		path = process.env.DURABLE_AUTH_FILE ?? DEFAULT_AUTH_FILE,
-		providerIds: ReadonlyMap<string, string> = new Map(),
-		isolated: ReadonlyMap<string, CredentialStore> = new Map(),
-	) {
+	constructor(path = process.env.DURABLE_AUTH_FILE ?? DEFAULT_AUTH_FILE, providerIds: ReadonlyMap<string, string> = new Map()) {
 		this.path = path.startsWith("~/") ? resolve(homedir(), path.slice(2)) : path;
+		// Configured names share the existing Pi credential and refresh lock for their provider kind.
 		this.providerIds = providerIds;
-		this.isolated = isolated;
 	}
 
 	private async readAll(): Promise<Record<string, unknown>> {
@@ -59,21 +54,14 @@ export class PiAuthStore implements CredentialStore {
 
 	async read(providerId: string, _options?: AuthOperationOptions): Promise<Credential | undefined> {
 		providerId = this.providerIds.get(providerId) ?? providerId;
-		const isolated = this.isolated.get(providerId);
-		if (isolated) return isolated.read(providerId, _options);
 		const value = (await this.readAll())[providerId];
 		return isCredential(value) ? value : undefined;
 	}
 
 	async list(_options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
 		const entries = await this.readAll();
-		const shared = Object.entries(entries).flatMap(([providerId, value]) =>
-			!this.isolated.has(providerId) && isCredential(value) ? [{ providerId, type: value.type }] : []);
-		for (const [providerId, isolated] of this.isolated) {
-			const value = await isolated.read(providerId, _options);
-			if (value) shared.push({ providerId, type: value.type });
-		}
-		return shared;
+		return Object.entries(entries).flatMap(([providerId, value]) =>
+			isCredential(value) ? [{ providerId, type: value.type }] : []);
 	}
 
 	async modify(
@@ -82,8 +70,6 @@ export class PiAuthStore implements CredentialStore {
 		options?: AuthOperationOptions,
 	): Promise<Credential | undefined> {
 		providerId = this.providerIds.get(providerId) ?? providerId;
-		const isolated = this.isolated.get(providerId);
-		if (isolated) return isolated.modify(providerId, fn, options);
 		const previous = this.chains.get(providerId) ?? Promise.resolve();
 		const next = previous.catch(() => undefined).then(async () => {
 			options?.signal?.throwIfAborted();
@@ -105,8 +91,6 @@ export class PiAuthStore implements CredentialStore {
 
 	async delete(providerId: string, _options?: AuthOperationOptions): Promise<void> {
 		providerId = this.providerIds.get(providerId) ?? providerId;
-		const isolated = this.isolated.get(providerId);
-		if (isolated) return isolated.delete(providerId, _options);
 		const entries = await this.readAll();
 		if (!(providerId in entries)) return;
 		delete entries[providerId];
